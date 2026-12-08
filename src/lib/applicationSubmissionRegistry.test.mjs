@@ -4,12 +4,20 @@ import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const read = (path) => readFile(resolve(root, path), "utf8");
+// Normalize CRLF so source-order assertions pass on Windows checkouts (core.autocrlf=true).
+const read = async (path) => (await readFile(resolve(root, path), "utf8")).replace(/\r\n/g, "\n");
+
+// The data cleanup script is gitignored on purpose (it deletes all application
+// data), so it only exists on machines that hold a local copy.
+const readOptional = (path) => read(path).catch((error) => {
+  if (error.code === "ENOENT") return null;
+  throw error;
+});
 
 const [handler, migration, cleanup, adminDelete] = await Promise.all([
   read("supabase/functions/submit-application/index.ts"),
   read("supabase/application_submission_registry_review.sql"),
-  read("supabase/application_test_data_cleanup_review.sql"),
+  readOptional("supabase/application_test_data_cleanup_review.sql"),
   read("supabase/admin_delete_application_review.sql"),
 ]);
 
@@ -57,9 +65,23 @@ assert.match(migration, /where r\.email_hash = v_email_hash\s+or r\.auth_user_id
 assert.match(migration, /return 'legacy_identity_conflict'/i);
 assert.match(migration, /return 'identity_conflict'/i);
 assert.match(migration, /Only disposable test identities may be reset/i);
-assert.match(migration, /example\\\\\.test\|test\\\\\.invalid/i);
+// With standard_conforming_strings = on, '\\.' in SQL is "literal backslash, then
+// any character", which rejected every real disposable test email. Require '\.'.
+assert.match(migration, /example\\\.test\|test\\\.invalid/i);
+assert.doesNotMatch(migration, /example\\\\\.test|test\\\\\.invalid/i, "the double-backslash pattern must not return");
+const resetPattern = migration.match(/function public\.reset_disposable_test_submission_identity[\s\S]*?v_email !~ '([^']+)'/i);
+assert.ok(resetPattern, "the reset function must check the email against a pattern");
+const resetRegex = new RegExp(resetPattern[1]);
+assert.ok(resetRegex.test("someone@example.test"), "reset accepts example.test identities");
+assert.ok(resetRegex.test("someone@test.invalid"), "reset accepts test.invalid identities");
+assert.ok(!resetRegex.test("someone@exampleXtest"), "reset rejects look-alike domains");
+assert.ok(!resetRegex.test("someone@gmail.com"), "reset rejects real identities");
 
-assert.doesNotMatch(cleanup, /delete from public\.application_submission_registry/i);
+if (cleanup === null) {
+  console.log("NOTICE: supabase/application_test_data_cleanup_review.sql is absent (gitignored); skipped its registry check.");
+} else {
+  assert.doesNotMatch(cleanup, /delete from public\.application_submission_registry/i);
+}
 assert.doesNotMatch(adminDelete, /application_submission_registry/i);
 
 console.log("application submission registry contract tests passed");
