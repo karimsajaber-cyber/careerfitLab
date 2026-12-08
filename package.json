@@ -11,6 +11,7 @@
     "test:application-registry": "node src/lib/applicationSubmissionRegistry.test.mjs",
     "test:job-contract": "node supabase/functions/_shared/jobRequirementContract.test.mjs",
     "test:job-parser": "node supabase/functions/_shared/jobRequirementParser.test.mjs",
+    "test:evidence-matching": "node supabase/functions/_shared/evidenceMatching.test.mjs",
     "test:semantic-validation": "node supabase/functions/_shared/semanticValidationPhase2.test.mjs",
     "test:semantic-integration": "node supabase/functions/_shared/semanticIntegration.test.mjs",
     "test:semantic-provider-eval": "node supabase/functions/_shared/semanticProviderQualityEvaluation.test.mjs",
