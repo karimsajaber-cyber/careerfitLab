@@ -48,12 +48,18 @@ export type EvidenceMatchingFailureReason =
   | "unverified_evidence_excerpt"
   | "malformed_match_response"
   | "invalid_evidence_reference"
-  | "unsupported_match_claim";
+  | "unsupported_match_claim"
+  // Server-side service steps (runEvidenceMatchingForUser)
+  | "configuration_unavailable"
+  | "profile_unavailable"
+  | "quota_unavailable"
+  | "quota_exceeded";
 
 export type EvidenceMatchingConfiguration = {
   mode: "off" | "on";
   extractionTimeoutMs: number;
   matchingTimeoutMs: number;
+  supportOperationTimeoutMs: number;
   providerId: string;
   providerModel: string;
 };
@@ -62,6 +68,7 @@ export const DEFAULT_EVIDENCE_MATCHING_CONFIGURATION: EvidenceMatchingConfigurat
   mode: "off",
   extractionTimeoutMs: 30_000,
   matchingTimeoutMs: 45_000,
+  supportOperationTimeoutMs: 1_500,
   providerId: "openai_responses",
   providerModel: "gpt-5-mini",
 };
@@ -365,4 +372,126 @@ export async function orchestrateEvidenceMatching(
     const failure = error instanceof EvidenceMatchingFailure ? error : new EvidenceMatchingFailure("provider_failure");
     return { ok: false, reason: failure.reason, validationErrorCodes: failure.validationErrorCodes };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Service: the full server-side request for one authenticated user. The
+// profile is loaded server-side by the verified user id; the request body only
+// carries the job posting, its parsed requirements, and the UI language.
+// ---------------------------------------------------------------------------
+
+/** Telemetry only: counts and timings, never profile or posting text. */
+export type EvidenceMatchingAttemptRecord = {
+  succeeded: boolean;
+  outcome: "succeeded" | EvidenceMatchingFailureReason;
+  validationErrorCodes: string[];
+  requirementCount: number;
+  evidenceCount: number | null;
+  statusCounts: Record<MatchStatus, number> | null;
+  latencyMs: number;
+  usage: EvidenceMatchingUsage | null;
+  providerId: string;
+  providerModel: string;
+};
+
+export type EvidenceMatchingRepository = {
+  readConfiguration(): Promise<EvidenceMatchingConfiguration>;
+  /** The stored career profile (profile_data), or null when the user has none. */
+  loadProfile(userId: string): Promise<unknown | null>;
+  /** Attempt id, or null when the user's quota is exhausted. */
+  reserveAttempt(userId: string): Promise<string | null>;
+  /** Failed attempts are released and do not count toward the quota. */
+  completeAttempt(attemptId: string, record: EvidenceMatchingAttemptRecord): Promise<void>;
+};
+
+export type EvidenceMatchingServiceDependencies = {
+  repository: EvidenceMatchingRepository;
+  provider: EvidenceMatchingProvider;
+  now?: () => number;
+};
+
+const REQUEST_KEYS = new Set(["jobDescription", "requirementParseResult", "language"]);
+
+function addUsage(a: EvidenceMatchingUsage | null, b: EvidenceMatchingUsage | null): EvidenceMatchingUsage | null {
+  if (!a) return b;
+  if (!b) return a;
+  const sum = (x: number | null, y: number | null) => (x === null && y === null ? null : (x ?? 0) + (y ?? 0));
+  return { inputTokens: sum(a.inputTokens, b.inputTokens), outputTokens: sum(a.outputTokens, b.outputTokens), totalTokens: sum(a.totalTokens, b.totalTokens) };
+}
+
+export async function runEvidenceMatchingForUser(
+  userId: string,
+  body: unknown,
+  dependencies: EvidenceMatchingServiceDependencies,
+): Promise<EvidenceMatchingOutcome> {
+  if (!isObject(body)) return { ok: false, reason: "invalid_request", errors: [{ path: "$", code: "not_an_object" }] };
+  const unknownKeys = Object.keys(body).filter((key) => !REQUEST_KEYS.has(key));
+  if (unknownKeys.length) {
+    return { ok: false, reason: "invalid_request", errors: unknownKeys.map((key) => ({ path: key, code: "unknown_key" })) };
+  }
+
+  const now = dependencies.now || Date.now;
+  const started = now();
+  const { repository, provider } = dependencies;
+
+  let configuration: EvidenceMatchingConfiguration;
+  try {
+    configuration = await bounded(repository.readConfiguration(), DEFAULT_EVIDENCE_MATCHING_CONFIGURATION.supportOperationTimeoutMs, "configuration_unavailable");
+  } catch {
+    return { ok: false, reason: "configuration_unavailable" };
+  }
+  if (configuration.mode !== "on") return { ok: false, reason: "disabled" };
+
+  let storedProfile: unknown;
+  try {
+    storedProfile = await bounded(repository.loadProfile(userId), configuration.supportOperationTimeoutMs, "profile_unavailable");
+  } catch {
+    return { ok: false, reason: "profile_unavailable" };
+  }
+  if (storedProfile === null || storedProfile === undefined) {
+    return { ok: false, reason: "profile_incomplete", errors: [{ path: "profile", code: "not_found" }] };
+  }
+
+  const build = buildEvidenceMatchingInput({
+    storedProfile,
+    jobDescription: body.jobDescription,
+    requirementParseResult: body.requirementParseResult,
+    language: body.language,
+  });
+  if (!build.ok) return { ok: false, reason: build.reason, errors: build.errors };
+
+  const preflight = provider.preflight?.(configuration);
+  if (preflight) return { ok: false, reason: preflight };
+
+  let attemptId: string | null;
+  try {
+    attemptId = await bounded(repository.reserveAttempt(userId), configuration.supportOperationTimeoutMs, "quota_unavailable");
+  } catch {
+    return { ok: false, reason: "quota_unavailable" };
+  }
+  if (!attemptId) return { ok: false, reason: "quota_exceeded" };
+
+  const outcome = await orchestrateEvidenceMatching(build, { provider, configuration });
+
+  try {
+    await bounded(
+      repository.completeAttempt(attemptId, {
+        succeeded: outcome.ok,
+        outcome: outcome.ok ? "succeeded" : outcome.reason,
+        validationErrorCodes: outcome.ok ? [] : outcome.validationErrorCodes ?? [],
+        requirementCount: build.input.requirements.length,
+        evidenceCount: outcome.ok ? outcome.result.evidence.evidence.length : null,
+        statusCounts: outcome.ok ? outcome.result.summary.counts : null,
+        latencyMs: Math.max(0, now() - started),
+        usage: outcome.ok ? addUsage(outcome.usage.extraction, outcome.usage.matching) : null,
+        providerId: configuration.providerId,
+        providerModel: configuration.providerModel,
+      }),
+      configuration.supportOperationTimeoutMs,
+      "provider_failure",
+    );
+  } catch {
+    /* telemetry is non-critical; an unreleased reservation fails closed */
+  }
+  return outcome;
 }
