@@ -31,7 +31,9 @@ import {
   RequirementMatchSet,
   validateCandidateEvidenceSet,
   validateRequirementMatchSet,
+  computeMatchYears,
 } from "./evidenceMatchingContract.ts";
+import { derivePeriod, isYearMonth, YearMonth } from "./evidencePeriods.ts";
 
 export type EvidenceMatchingLanguage = "ar" | "en";
 
@@ -80,6 +82,8 @@ export type EvidenceMatchingInput = {
   jobDescription: string;
   requirements: JobRequirement[];
   language: EvidenceMatchingLanguage;
+  /** Month "present" in an evidence date resolves to ("YYYY-MM", UTC). Fixed per request. */
+  asOf: YearMonth;
 };
 
 export type EvidenceMatchingInputBuild =
@@ -94,9 +98,15 @@ export type EvidenceExtractionRequest = {
   providerModel: string;
 };
 
+/** Requirement metadata for matching. The requirement's own sourceSnippet is not resent; alternative snippets are, so a match can quote one. */
+export type MatchRequirementView = Pick<
+  JobRequirement,
+  "id" | "category" | "text" | "priority" | "weight" | "expectedEvidence" | "experience" | "qualification" | "acceptedAlternatives"
+>;
+
 export type EvidenceMatchRequest = {
   language: EvidenceMatchingLanguage;
-  requirements: Array<Pick<JobRequirement, "id" | "category" | "text" | "importance" | "isDisqualifier" | "expectedEvidence">>;
+  requirements: MatchRequirementView[];
   evidence: CandidateEvidenceItem[];
   providerId: string;
   providerModel: string;
@@ -109,7 +119,7 @@ export type EvidenceMatchingProvider = {
   preflight?(configuration: EvidenceMatchingConfiguration): EvidenceMatchingFailureReason | null;
   /** Must return { evidence: [{ sourceField, tier, sourceExcerpt }] }. */
   extractEvidence(request: EvidenceExtractionRequest, signal: AbortSignal): Promise<EvidenceMatchingProviderResponse>;
-  /** Must return { matches: [{ requirementId, status, matchedEvidenceIds, rationale, gapNote }] }. */
+  /** Must return { matches: [RequirementMatchItem fields] }, one per requirement. */
   matchRequirements(request: EvidenceMatchRequest, signal: AbortSignal): Promise<EvidenceMatchingProviderResponse>;
 };
 
@@ -124,6 +134,8 @@ export type MatchSummary = {
   metRequirementIds: string[];
   /** Eligibility barriers not proven MET, including UNKNOWN ones. */
   unresolvedDisqualifierIds: string[];
+  /** Matches whose gapSeverity is CRITICAL. */
+  criticalGapRequirementIds: string[];
 };
 
 export type EvidenceMatchingResult = {
@@ -194,9 +206,11 @@ export function buildEvidenceMatchingInput(value: {
   jobDescription: unknown;
   requirementParseResult: unknown;
   language: unknown;
+  asOf: unknown;
 }): EvidenceMatchingInputBuild {
   const errors: InputError[] = [];
   if (value.language !== "ar" && value.language !== "en") errors.push({ path: "language", code: "invalid_enum" });
+  if (!isYearMonth(value.asOf)) errors.push({ path: "asOf", code: "invalid_as_of" });
   const profile = readStoredProfile(value.storedProfile, errors);
   const description = validateJobDescriptionInput(value.jobDescription);
   if (!description.ok) errors.push(...description.errors);
@@ -214,29 +228,38 @@ export function buildEvidenceMatchingInput(value: {
     return { ok: false, reason: "profile_incomplete", errors: [{ path: "profile", code: "no_evidence_fields" }] };
   }
   if (!requirements.length) return { ok: false, reason: "no_requirements", errors: [{ path: "requirements", code: "empty" }] };
-  return { ok: true, input: { profile, jobDescription: description.value, requirements, language: value.language as EvidenceMatchingLanguage } };
+  return { ok: true, input: { profile, jobDescription: description.value, requirements, language: value.language as EvidenceMatchingLanguage, asOf: value.asOf as YearMonth } };
 }
 
 // ---------------------------------------------------------------------------
 // Provider output normalization. Server-owned fields (id, isSubstantiated,
-// contractVersion) are never accepted from the provider.
+// period, years, contractVersion) are never accepted from the provider.
 // ---------------------------------------------------------------------------
 const uniqueCodes = (errors: Array<{ code: string }>) => [...new Set(errors.map((error) => error.code))].sort();
 
-export function normalizeProviderEvidence(raw: unknown, profile: CandidateProfile): CandidateEvidenceSet {
+/**
+ * The provider returns { sourceField, tier, sourceExcerpt, dateText }. The
+ * server assigns the id, derives isSubstantiated from the tier and the verified
+ * period from the quoted dates; the contract then re-checks every one of them.
+ */
+export function normalizeProviderEvidence(raw: unknown, profile: CandidateProfile, asOf: YearMonth): CandidateEvidenceSet {
   if (!isObject(raw) || !Array.isArray(raw.evidence) || Object.keys(raw).some((key) => key !== "evidence")) {
     throw new EvidenceMatchingFailure("malformed_evidence_response", ["provider_shape"]);
   }
-  if (raw.evidence.some((item) => isObject(item) && ("id" in item || "isSubstantiated" in item))) {
+  if (raw.evidence.some((item) => isObject(item) && ("id" in item || "isSubstantiated" in item || "period" in item))) {
     throw new EvidenceMatchingFailure("malformed_evidence_response", ["provider_supplied_server_field"]);
   }
   const evidence = raw.evidence.map((item, index) => {
     if (!isObject(item)) return item;
     const tier = item.tier;
     const derived = (EVIDENCE_TIERS as readonly unknown[]).includes(tier) ? isSubstantiatedTier(tier as EvidenceTier) : false;
-    return { id: `ev_${index + 1}`, ...item, isSubstantiated: derived };
+    const dateText = item.dateText;
+    const period = isObject(dateText) && typeof dateText.start === "string" && typeof dateText.end === "string"
+      ? derivePeriod({ start: dateText.start.trim(), end: dateText.end.trim() }, asOf)
+      : null;
+    return { id: `ev_${index + 1}`, ...item, isSubstantiated: derived, period };
   });
-  const validation = validateCandidateEvidenceSet({ contractVersion: CANDIDATE_EVIDENCE_CONTRACT_VERSION, evidence }, profile);
+  const validation = validateCandidateEvidenceSet({ contractVersion: CANDIDATE_EVIDENCE_CONTRACT_VERSION, asOf, evidence }, profile);
   if (validation.ok) return validation.value;
   const codes = uniqueCodes(validation.errors);
   const reason = codes.length === 1 && codes[0] === "excerpt_not_in_source_field" ? "unverified_evidence_excerpt" : "malformed_evidence_response";
@@ -251,16 +274,42 @@ export function normalizeProviderMatches(
   if (!isObject(raw) || !Array.isArray(raw.matches) || Object.keys(raw).some((key) => key !== "matches")) {
     throw new EvidenceMatchingFailure("malformed_match_response", ["provider_shape"]);
   }
-  const validation = validateRequirementMatchSet({ contractVersion: REQUIREMENT_MATCH_CONTRACT_VERSION, matches: raw.matches }, requirements, evidence);
+  if (raw.matches.some((item) => isObject(item) && ("actualWorkYears" in item || "equivalentAppliedYears" in item))) {
+    throw new EvidenceMatchingFailure("malformed_match_response", ["provider_supplied_server_field"]);
+  }
+  // Years come only from the verified periods of the evidence each match cites.
+  const requirementsById = new Map(requirements.map((requirement) => [requirement.id, requirement]));
+  const evidenceById = new Map(evidence.map((item) => [item.id, item]));
+  const matches = raw.matches.map((item) => {
+    if (!isObject(item)) return item;
+    const requirement = typeof item.requirementId === "string" ? requirementsById.get(item.requirementId) : undefined;
+    const ids = Array.isArray(item.matchedEvidenceIds) ? item.matchedEvidenceIds : [];
+    const cited = ids.map((id) => (typeof id === "string" ? evidenceById.get(id) : undefined)).filter((found): found is CandidateEvidenceItem => !!found);
+    const years = requirement && typeof item.status === "string"
+      ? computeMatchYears(requirement, item.status as MatchStatus, cited)
+      : { actualWorkYears: null, equivalentAppliedYears: null };
+    return { ...item, ...years };
+  });
+  const validation = validateRequirementMatchSet({ contractVersion: REQUIREMENT_MATCH_CONTRACT_VERSION, matches }, requirements, evidence);
   if (validation.ok) return validation.value;
   const codes = uniqueCodes(validation.errors);
-  const reason = codes.includes("unknown_evidence_id")
+  const reason = codes.includes("unknown_evidence_id") || codes.includes("unknown_alternative")
     ? "invalid_evidence_reference"
-    : codes.includes("met_without_substantiated_evidence")
+    : codes.some((code) => OVERCLAIM_CODES.has(code))
     ? "unsupported_match_claim"
     : "malformed_match_response";
   throw new EvidenceMatchingFailure(reason, codes);
 }
+
+/** The provider asserted more than the cited evidence proves. */
+const OVERCLAIM_CODES: ReadonlySet<string> = new Set([
+  "met_without_substantiated_evidence",
+  "strength_exceeds_evidence",
+  "resolution_without_evidence",
+  "met_below_min_years",
+  "met_without_credential_evidence",
+  "alternative_without_evidence",
+]);
 
 export function summarizeMatches(matches: readonly RequirementMatchItem[], requirements: readonly JobRequirement[]): MatchSummary {
   const counts: Record<MatchStatus, number> = { MET: 0, PARTIALLY_MET: 0, MISSING: 0, UNKNOWN: 0, NOT_APPLICABLE: 0 };
@@ -273,8 +322,9 @@ export function summarizeMatches(matches: readonly RequirementMatchItem[], requi
     counts,
     metRequirementIds: matches.filter((match) => match.status === "MET").map((match) => match.requirementId),
     unresolvedDisqualifierIds: requirements
-      .filter((requirement) => requirement.isDisqualifier && statusById.get(requirement.id) !== "MET")
+      .filter((requirement) => requirement.priority === "DISQUALIFIER" && statusById.get(requirement.id) !== "MET")
       .map((requirement) => requirement.id),
+    criticalGapRequirementIds: matches.filter((match) => match.gapSeverity === "CRITICAL").map((match) => match.requirementId),
   };
 }
 
@@ -321,7 +371,7 @@ export async function orchestrateEvidenceMatching(
   const preflight = provider.preflight?.(configuration);
   if (preflight) return { ok: false, reason: preflight };
 
-  const { profile, requirements, language } = build.input;
+  const { profile, requirements, language, asOf } = build.input;
   try {
     const extraction = await boundedCall(
       (signal) =>
@@ -342,16 +392,18 @@ export async function orchestrateEvidenceMatching(
       configuration.extractionTimeoutMs,
       "evidence_timeout",
     );
-    const evidence = normalizeProviderEvidence(extraction.result, profile);
+    const evidence = normalizeProviderEvidence(extraction.result, profile, asOf);
 
     const matching = await boundedCall(
       (signal) =>
         provider.matchRequirements(
           {
             language,
-            requirements: requirements.map(({ id, category, text, importance, isDisqualifier, expectedEvidence }) => ({
-              id, category, text, importance, isDisqualifier, expectedEvidence,
-            })),
+            requirements: requirements.map(
+              ({ id, category, text, priority, weight, expectedEvidence, experience, qualification, acceptedAlternatives }) => ({
+                id, category, text, priority, weight, expectedEvidence, experience, qualification, acceptedAlternatives,
+              }),
+            ),
             evidence: evidence.evidence,
             providerId: configuration.providerId,
             providerModel: configuration.providerModel,
@@ -457,6 +509,8 @@ export async function runEvidenceMatchingForUser(
     jobDescription: body.jobDescription,
     requirementParseResult: body.requirementParseResult,
     language: body.language,
+    // Fixed once per request; every later period check uses this month, never the clock.
+    asOf: new Date(started).toISOString().slice(0, 7),
   });
   if (!build.ok) return { ok: false, reason: build.reason, errors: build.errors };
 

@@ -1,0 +1,1064 @@
+// Evaluation & Decision — deterministic core (Cycle 3).
+//
+// Pure functions only: no AI provider, no Supabase, no clock, no randomness,
+// nothing asynchronous. The same inputs always give the same result, down to
+// the serialized JSON. Every input from Cycle 1 and Cycle 2 is re-validated
+// with that cycle's own contract before anything is computed, so a hand-edited
+// or round-tripped payload cannot smuggle in an invented requirement,
+// evidence item, alternative, or MET claim.
+//
+// Hard rules (tested):
+// - A DISQUALIFIER matched MISSING -> INELIGIBLE -> DO_NOT_APPLY.
+// - A DISQUALIFIER matched UNKNOWN / PARTIALLY_MET -> UNRESOLVED_CONDITIONS,
+//   which can never produce APPLY_NOW and never produces DO_NOT_APPLY.
+// - A gap blocks by its severity and resolution, not by its priority alone:
+//   an uncompensated CRITICAL gap -> IMPROVE_FIRST; a MINOR / nice-to-have gap
+//   never does on its own.
+// - Experience years are re-derived here from the verified evidence periods
+//   (computeMatchYears); a match whose years differ is rejected. Undated
+//   evidence proves 0 years and overlapping periods count once.
+// - Fulfillment and compensation are separate. Fit and MET use only explicit
+//   fulfillment (work years, plus applied years where the posting accepts
+//   them). Compensation (PROVISIONAL credits) only decides whether a gap still
+//   forces IMPROVE_FIRST: a compensated requirement stays unmet, and a
+//   compensated MANDATORY gap caps the decision at APPLY_WITH_CONDITIONS.
+//   A qualification gap is compensated only through an alternative the posting
+//   states. Barriers are never compensated.
+// - Screening is risk, never rejection: it ignores DISQUALIFIERs (Eligibility
+//   owns them), never produces DO_NOT_APPLY, and an at-risk or unresolved likely
+//   knockout blocks APPLY_NOW.
+// - Strengths cite only substantiated evidence the match cited. Action items,
+//   gap analysis, reasons, and linked evidence cite only real requirement and
+//   evidence ids, and carry the Cycle 2 gapNote verbatim: no generic advice.
+
+import {
+  isDisqualifier,
+  JobRequirement,
+  RequirementPriority,
+  validateJobDescriptionInput,
+  validateJobRequirementParseResult,
+} from "./jobRequirementContract.ts";
+import {
+  CandidateEvidenceItem,
+  CandidateProfile,
+  computeMatchYears,
+  EVIDENCE_TIERS,
+  EvidenceTier,
+  explicitFulfillmentYears,
+  GapSeverity,
+  RequirementMatchItem,
+  validateCandidateEvidenceSet,
+  validateRequirementMatchSet,
+} from "./evidenceMatchingContract.ts";
+import {
+  ActionItemKind,
+  ApplicationFormInput,
+  Compensation,
+  CompensationBasis,
+  CompetitivenessBand,
+  CompetitivenessDimension,
+  Decision,
+  DecisionActionItem,
+  DecisionReason,
+  DecisionReasonCode,
+  DecisionStrength,
+  EligibilityDimension,
+  EVALUATION_DECISION_CONTRACT_VERSION,
+  EVALUATION_POLICY,
+  EvaluationDecisionResult,
+  EvaluationInputError,
+  EvaluationLanguage,
+  EvaluationOutcome,
+  ExplainableDecision,
+  FitBand,
+  FitDimension,
+  GapAnalysisEntry,
+  GapStatus,
+  KnockoutCheck,
+  KnockoutOutcome,
+  LinkedEvidence,
+  ReadinessDimension,
+  ScreeningAssessment,
+  ScreeningStatus,
+  ScreeningUnknownReason,
+  TransferabilityBasis,
+  TransferabilityNote,
+} from "./evaluationDecisionContract.ts";
+
+export type EvaluationDecisionInput = {
+  language: unknown;
+  jobDescription: unknown;
+  /** Cycle 1 JobRequirementParseResult; re-validated against jobDescription. */
+  requirementParseResult: unknown;
+  /** Cycle 2 CandidateProfile (camelCase); evidence excerpts are re-checked against it. */
+  profile: unknown;
+  /** Cycle 2 CandidateEvidenceSet. */
+  evidence: unknown;
+  /** Cycle 2 RequirementMatchSet. */
+  matches: unknown;
+  /** Optional: what the application form screens on. Absent / null -> screening UNKNOWN. */
+  applicationForm?: unknown;
+};
+
+/** A requirement joined with its single validated match and the evidence it cites. */
+export type AssessedRequirement = {
+  requirement: JobRequirement;
+  match: RequirementMatchItem;
+  cited: CandidateEvidenceItem[];
+};
+type Assessed = AssessedRequirement;
+type GapEntry = Assessed & { match: RequirementMatchItem & { status: GapStatus; gapNote: string } };
+
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const prefix = (stage: string, errors: Array<{ path: string; code: string }>): EvaluationInputError[] =>
+  errors.map((error) => ({ path: `${stage}${error.path.startsWith("$") ? error.path.slice(1) : `.${error.path}`}`, code: error.code }));
+
+// ---------------------------------------------------------------------------
+// Input validation
+// ---------------------------------------------------------------------------
+const PROFILE_TEXT_KEYS = ["professionalSummary", "experienceSummary", "educationSummary"] as const;
+const PROFILE_LIST_KEYS = ["targetRoles", "skills"] as const;
+
+function validateProfile(value: unknown): { ok: true; value: CandidateProfile } | { ok: false; errors: EvaluationInputError[] } {
+  if (!isObject(value)) return { ok: false, errors: [{ path: "profile", code: "not_an_object" }] };
+  const errors: EvaluationInputError[] = [];
+  const allowed: readonly string[] = [...PROFILE_TEXT_KEYS, ...PROFILE_LIST_KEYS];
+  for (const key of Object.keys(value)) if (!allowed.includes(key)) errors.push({ path: `profile.${key}`, code: "unknown_key" });
+  for (const key of PROFILE_TEXT_KEYS) {
+    if (typeof value[key] !== "string") errors.push({ path: `profile.${key}`, code: "wrong_type" });
+  }
+  for (const key of PROFILE_LIST_KEYS) {
+    const list = value[key];
+    if (!Array.isArray(list) || list.some((item) => typeof item !== "string")) errors.push({ path: `profile.${key}`, code: "wrong_type" });
+  }
+  if (errors.length) return { ok: false, errors };
+  return {
+    ok: true,
+    value: {
+      professionalSummary: value.professionalSummary as string,
+      targetRoles: [...(value.targetRoles as string[])],
+      skills: [...(value.skills as string[])],
+      experienceSummary: value.experienceSummary as string,
+      educationSummary: value.educationSummary as string,
+    },
+  };
+}
+
+function validateApplicationForm(
+  value: unknown,
+  requirementIds: ReadonlySet<string>,
+): { ok: true; value: ApplicationFormInput | null } | { ok: false; errors: EvaluationInputError[] } {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (!isObject(value)) return { ok: false, errors: [{ path: "applicationForm", code: "not_an_object" }] };
+  const errors: EvaluationInputError[] = [];
+  for (const key of Object.keys(value)) if (key !== "knockoutRequirementIds") errors.push({ path: `applicationForm.${key}`, code: "unknown_key" });
+  const ids = value.knockoutRequirementIds;
+  if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string")) {
+    errors.push({ path: "applicationForm.knockoutRequirementIds", code: "wrong_type" });
+  } else {
+    if (new Set(ids).size !== ids.length) errors.push({ path: "applicationForm.knockoutRequirementIds", code: "duplicate_id" });
+    ids.forEach((id, index) => {
+      if (!requirementIds.has(id as string)) errors.push({ path: `applicationForm.knockoutRequirementIds[${index}]`, code: "unknown_requirement_id" });
+    });
+  }
+  if (errors.length) return { ok: false, errors };
+  return { ok: true, value: { knockoutRequirementIds: [...(ids as string[])] } };
+}
+
+type ValidatedInput = {
+  language: EvaluationLanguage;
+  asOf: string;
+  requirements: JobRequirement[];
+  evidence: CandidateEvidenceItem[];
+  matches: RequirementMatchItem[];
+  applicationForm: ApplicationFormInput | null;
+};
+
+function validateInput(input: EvaluationDecisionInput): { ok: true; value: ValidatedInput } | Extract<EvaluationOutcome, { ok: false }> {
+  if (!isObject(input)) return { ok: false, reason: "invalid_requirements", errors: [{ path: "$", code: "not_an_object" }] };
+  if (input.language !== "ar" && input.language !== "en") {
+    return { ok: false, reason: "invalid_language", errors: [{ path: "language", code: "invalid_enum" }] };
+  }
+  const description = validateJobDescriptionInput(input.jobDescription);
+  if (!description.ok) return { ok: false, reason: "invalid_job_description", errors: description.errors };
+
+  const parsed = validateJobRequirementParseResult(input.requirementParseResult, description.value);
+  if (!parsed.ok) return { ok: false, reason: "invalid_requirements", errors: prefix("requirementParseResult", parsed.errors) };
+  if (!parsed.value.requirements.length) {
+    return { ok: false, reason: "no_requirements", errors: [{ path: "requirementParseResult.requirements", code: "empty" }] };
+  }
+
+  const profile = validateProfile(input.profile);
+  if (!profile.ok) return { ok: false, reason: "invalid_profile", errors: profile.errors };
+
+  const evidence = validateCandidateEvidenceSet(input.evidence, profile.value);
+  if (!evidence.ok) return { ok: false, reason: "invalid_evidence", errors: prefix("evidence", evidence.errors) };
+
+  const matches = validateRequirementMatchSet(input.matches, parsed.value.requirements, evidence.value.evidence);
+  if (!matches.ok) return { ok: false, reason: "invalid_matches", errors: prefix("matches", matches.errors) };
+
+  const form = validateApplicationForm(input.applicationForm, new Set(parsed.value.requirements.map((requirement) => requirement.id)));
+  if (!form.ok) return { ok: false, reason: "invalid_application_form", errors: form.errors };
+
+  return {
+    ok: true,
+    value: {
+      language: input.language,
+      asOf: evidence.value.asOf,
+      requirements: parsed.value.requirements,
+      evidence: evidence.value.evidence,
+      matches: matches.value.matches,
+      applicationForm: form.value,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+const P = EVALUATION_POLICY;
+const round = (value: number, digits = 4) => Math.round(value * 10 ** digits) / 10 ** digits;
+const toScore = (ratio: number) => Math.max(0, Math.min(100, Math.round(ratio * 100)));
+const tierRank = (tier: EvidenceTier) => EVIDENCE_TIERS.indexOf(tier); // lower = stronger
+const SEVERITY_RANK: Record<GapSeverity, number> = { CRITICAL: 0, MODERATE: 1, MINOR: 2, NONE: 3 };
+const PRIORITY_RANK: Record<RequirementPriority, number> = { DISQUALIFIER: 0, MANDATORY: 1, PREFERRED: 2, NICE_TO_HAVE: 3 };
+
+const isSupported = (entry: Assessed) => entry.match.status === "MET" || entry.match.status === "PARTIALLY_MET";
+const isGap = (entry: Assessed): entry is GapEntry =>
+  entry.match.status === "PARTIALLY_MET" || entry.match.status === "MISSING" || entry.match.status === "UNKNOWN";
+const proofOf = (entry: Assessed) => entry.cited.filter((item) => item.isSubstantiated);
+const unique = (ids: string[]) => [...new Set(ids)];
+
+function weightedAverage(entries: readonly Assessed[], value: (entry: Assessed) => number): number | null {
+  const total = entries.reduce((sum, entry) => sum + entry.requirement.weight, 0);
+  if (!total) return null;
+  return entries.reduce((sum, entry) => sum + entry.requirement.weight * value(entry), 0) / total;
+}
+
+const quote = (language: EvaluationLanguage, text: string) => (language === "ar" ? `«${text}»` : `“${text}”`);
+const listOf = (language: EvaluationLanguage, items: string[]) => items.join(language === "ar" ? "، " : "; ");
+
+/**
+ * Years that EXPLICITLY fulfill minYears: verified work years, plus verified
+ * applied years only where the posting accepts them (experienceType RELEVANT,
+ * or an alternative the posting states and the match cites). No policy credit.
+ * Null when the requirement has no stated years or the match carries none.
+ */
+export function fulfilledYears(entry: AssessedRequirement): number | null {
+  const years = explicitFulfillmentYears(entry.requirement, entry.match);
+  return years === null ? null : round(years);
+}
+
+/**
+ * Years credited for COMPENSATION only (PROVISIONAL policy): verified work
+ * years in full, applied years at the experienceType's credit, or in full when
+ * the match cites an alternative the posting states. Never used for MET or Fit.
+ */
+export function compensationYears(entry: AssessedRequirement): number | null {
+  const experience = entry.requirement.experience;
+  const { actualWorkYears: actual, equivalentAppliedYears: equivalent } = entry.match;
+  if (!experience || actual === null || equivalent === null) return null;
+  const credit = entry.match.acceptedAlternativeSnippet !== null ? 1 : P.compensationYearsCredit[experience.experienceType];
+  return round(actual + equivalent * credit);
+}
+
+/** Explicit fulfillment degree 0–1 of one applicable requirement (compensation is not fulfillment). */
+export function fulfillmentDegree(entry: AssessedRequirement): number {
+  const status = entry.match.status;
+  if (status === "MET") return 1;
+  if (status === "NOT_APPLICABLE") return 0;
+  const years = fulfilledYears(entry);
+  if (status === "PARTIALLY_MET" && years !== null) {
+    return round(Math.min(P.partialYearsFulfillmentCap, years / entry.requirement.experience!.minYears));
+  }
+  return P.statusFulfillment[status];
+}
+
+/**
+ * Whether a gap is offset, and on what basis. Only PARTIALLY_MET non-barrier
+ * gaps graded COMPENSABLE / TRANSFERABLE with enough proof (policy) qualify;
+ * then years requirements must clear the PROVISIONAL compensation share of
+ * minYears, and qualification requirements need an alternative the posting
+ * states. An offset gap is still unmet: the match status is never changed.
+ */
+export function compensationFor(entry: AssessedRequirement, language: EvaluationLanguage): Compensation | null {
+  const { requirement, match } = entry;
+  if (isDisqualifier(requirement) || match.status !== "PARTIALLY_MET") return null;
+  if (match.gapResolution !== "COMPENSABLE" && match.gapResolution !== "TRANSFERABLE") return null;
+  const strengths: readonly string[] = P.compensatingStrengths[match.gapResolution];
+  if (!strengths.includes(match.requirementSpecificStrength)) return null;
+  const proof = proofOf(entry);
+  if (!proof.length) return null;
+
+  const alternative = match.acceptedAlternativeSnippet;
+  let basis: CompensationBasis;
+  let years: number | null = null;
+  if (requirement.experience) {
+    years = compensationYears(entry);
+    if (years === null || years < requirement.experience.minYears * P.compensationMinYearsShare) return null;
+    basis = alternative !== null ? "POSTING_ALTERNATIVE" : "APPLIED_EXPERIENCE";
+  } else if (requirement.qualification) {
+    // A degree or certificate is not offset by projects unless the posting says so.
+    if (alternative === null) return null;
+    basis = "POSTING_ALTERNATIVE";
+  } else {
+    basis = alternative !== null ? "POSTING_ALTERNATIVE" : "TRANSFERABLE_EVIDENCE";
+  }
+  return {
+    requirementId: requirement.id,
+    basis,
+    evidenceIds: proof.map((item) => item.id),
+    acceptedAlternativeSnippet: alternative,
+    effectiveYears: years,
+    text: compensationText(language, basis, requirement, years, alternative),
+  };
+}
+
+function compensationText(
+  language: EvaluationLanguage,
+  basis: CompensationBasis,
+  requirement: JobRequirement,
+  years: number | null,
+  alternative: string | null,
+): string {
+  const req = quote(language, requirement.text);
+  const yearsPart = years === null || !requirement.experience
+    ? ""
+    : language === "ar"
+      ? ` (${years} من ${requirement.experience.minYears} سنوات محتسبة للتعويض وفق سياسة مبدئية)`
+      : ` (${years} of ${requirement.experience.minYears} years credited for compensation under a provisional policy)`;
+  if (language === "ar") {
+    switch (basis) {
+      case "POSTING_ALTERNATIVE": return `الإعلان يقبل بديلاً عن ${req}: ${quote(language, alternative!)}، وأدلتك تقترب منه دون أن تستوفيه كاملاً${yearsPart}.`;
+      case "APPLIED_EXPERIENCE": return `مشاريعك وخبرتك التطبيقية تعوّض جزئياً نقص سنوات الخبرة الرسمية في ${req}، لكن الشرط نفسه غير مستوفى${yearsPart}.`;
+      case "TRANSFERABLE_EVIDENCE": return `أدلتك من سياق آخر تعوّض ${req}، لكن الشرط نفسه غير مستوفى كما ورد.`;
+    }
+  }
+  switch (basis) {
+    case "POSTING_ALTERNATIVE": return `The posting accepts an alternative to ${req}: ${quote(language, alternative!)}; your evidence comes close to it without fully meeting it${yearsPart}.`;
+    case "APPLIED_EXPERIENCE": return `Your applied projects and hands-on experience offset, but do not meet, the formal years required by ${req}${yearsPart}.`;
+    case "TRANSFERABLE_EVIDENCE": return `Your evidence from another context offsets ${req}, but the requirement itself is not met as written.`;
+  }
+}
+
+/** Strength of the cited proof relative to what the requirement asks for (0–1). */
+export function evidenceStrength(entry: AssessedRequirement, compensated: boolean): number {
+  if (!entry.cited.length) return 0;
+  if (compensated) return P.compensatedTierStrength;
+  const natural: readonly EvidenceTier[] = P.naturalProofTiers[entry.requirement.expectedEvidence];
+  return Math.max(...entry.cited.map((item) => (natural.includes(item.tier) ? 1 : P.tierStrength[item.tier])));
+}
+
+// ---------------------------------------------------------------------------
+// Dimensions (exported: each is deterministic and independently testable)
+// ---------------------------------------------------------------------------
+export function evaluateEligibility(disqualifiers: readonly AssessedRequirement[], language: EvaluationLanguage): EligibilityDimension {
+  const blocking = disqualifiers.filter((entry) => entry.match.status === "MISSING");
+  // PARTIALLY_MET on a barrier is still not proven: it stays unresolved, never a rejection.
+  const unresolved = disqualifiers.filter((entry) => entry.match.status === "UNKNOWN" || entry.match.status === "PARTIALLY_MET");
+  const texts = (entries: readonly Assessed[]) => listOf(language, entries.map((entry) => quote(language, entry.requirement.text)));
+
+  if (blocking.length) {
+    return {
+      status: "INELIGIBLE",
+      blockingRequirementIds: blocking.map((entry) => entry.requirement.id),
+      unresolvedRequirementIds: unresolved.map((entry) => entry.requirement.id),
+      explanation:
+        language === "ar"
+          ? `يشترط الإعلان صراحةً ما يلي ولا يستوفيه ملفك: ${texts(blocking)}.`
+          : `The posting explicitly requires the following, which your profile does not meet: ${texts(blocking)}.`,
+    };
+  }
+  if (unresolved.length) {
+    return {
+      status: "UNRESOLVED_CONDITIONS",
+      blockingRequirementIds: [],
+      unresolvedRequirementIds: unresolved.map((entry) => entry.requirement.id),
+      explanation:
+        language === "ar"
+          ? `شروط صريحة في الإعلان لم يثبتها ملفك بعد: ${texts(unresolved)}.`
+          : `Explicit conditions in the posting that your profile does not yet confirm: ${texts(unresolved)}.`,
+    };
+  }
+  return {
+    status: "ELIGIBLE",
+    blockingRequirementIds: [],
+    unresolvedRequirementIds: [],
+    explanation: disqualifiers.length
+      ? language === "ar"
+        ? "ملفك يثبت استيفاء جميع الشروط الصريحة في الإعلان."
+        : "Your profile confirms every explicit condition in the posting."
+      : language === "ar"
+        ? "لا يتضمن الإعلان شروطاً إقصائية صريحة."
+        : "The posting states no explicit eligibility barriers.",
+  };
+}
+
+function fitBand(score: number): FitBand {
+  if (score >= P.fitBandMin.HIGH) return "HIGH";
+  if (score >= P.fitBandMin.MODERATE) return "MODERATE";
+  return "LOW";
+}
+
+/** Weighted coverage: Σ(weight x fulfillment) / Σ weight over the assessed requirements. */
+export function evaluateFit(assessed: readonly AssessedRequirement[]): FitDimension {
+  const coverage = (priority: RequirementPriority) => {
+    const value = weightedAverage(assessed.filter((entry) => entry.requirement.priority === priority), fulfillmentDegree);
+    return value === null ? null : round(value);
+  };
+  const score = toScore(weightedAverage(assessed, fulfillmentDegree) ?? 0);
+  return {
+    score,
+    band: fitBand(score),
+    assessedWeight: assessed.reduce((sum, entry) => sum + entry.requirement.weight, 0),
+    mandatoryCoverage: coverage("MANDATORY"),
+    preferredCoverage: coverage("PREFERRED"),
+    niceToHaveCoverage: coverage("NICE_TO_HAVE"),
+  };
+}
+
+function transferabilityText(language: EvaluationLanguage, basis: TransferabilityBasis, requirementText: string): string {
+  const req = quote(language, requirementText);
+  if (language === "ar") {
+    switch (basis) {
+      case "DIRECT_WORK": return `دليلك على ${req} خبرة عمل في سياق مختلف عمّا يطلبه الشرط.`;
+      case "APPLIED_PROJECT": return `دليلك على ${req} مشروع منجز وليس النوع المعتاد من الإثبات.`;
+      case "FORMAL_TRAINING": return `دليلك على ${req} تعليم أو تدريب رسمي وليس خبرة عملية.`;
+      case "HANDS_ON_PRACTICE": return `دليلك على ${req} تدريب عملي أو تطوع وليس خبرة عمل رسمية.`;
+      case "CLAIM_ONLY": return `${req} مذكور كمهارة فقط دون استخدام موصوف يثبتها.`;
+    }
+  }
+  switch (basis) {
+    case "DIRECT_WORK": return `Your evidence for ${req} is work in a different context than the requirement asks for.`;
+    case "APPLIED_PROJECT": return `Your evidence for ${req} is a delivered project, not the usual kind of proof.`;
+    case "FORMAL_TRAINING": return `Your evidence for ${req} is formal education or training, not practical experience.`;
+    case "HANDS_ON_PRACTICE": return `Your evidence for ${req} is an internship, practice, or volunteering, not formal work.`;
+    case "CLAIM_ONLY": return `${req} is only listed as a skill, with no described use that proves it.`;
+  }
+}
+
+function competitivenessBand(score: number, substantiatedRatio: number): CompetitivenessBand {
+  if (substantiatedRatio === 0) return "WEAK";
+  let band: CompetitivenessBand =
+    score >= P.competitivenessBandMin.STRONG
+      ? "STRONG"
+      : score >= P.competitivenessBandMin.COMPETITIVE
+        ? "COMPETITIVE"
+        : score >= P.competitivenessBandMin.DEVELOPING
+          ? "DEVELOPING"
+          : "WEAK";
+  // Mostly-claimed coverage cannot read as competitive, whatever the score.
+  if (substantiatedRatio < P.substantiatedRatioForCompetitive && (band === "STRONG" || band === "COMPETITIVE")) band = "DEVELOPING";
+  return band;
+}
+
+/**
+ * How convincingly the covered part of the posting is proven (coverage itself
+ * is Fit, so it is not counted twice): Σ(w x f x s) / Σ(w x f), where w is the
+ * requirement weight, f its fulfillment degree, and s = requirement-relative
+ * evidence strength x the Cycle 2 requirementSpecificStrength factor. Evidence
+ * that is the natural proof for the requirement counts in full, other tiers at
+ * their policy strength, and a compensated gap's proof in full.
+ */
+export function evaluateCompetitiveness(assessed: readonly AssessedRequirement[], language: EvaluationLanguage): CompetitivenessDimension {
+  const compensations = assessed.flatMap((entry) => compensationFor(entry, language) ?? []);
+  const compensated = new Set(compensations.map((item) => item.requirementId));
+  let covered = 0;
+  let proven = 0;
+  for (const entry of assessed) {
+    const share = entry.requirement.weight * fulfillmentDegree(entry);
+    covered += share;
+    proven += share * evidenceStrength(entry, compensated.has(entry.requirement.id)) * P.requirementStrengthFactor[entry.match.requirementSpecificStrength];
+  }
+  const score = toScore(covered ? proven / covered : 0);
+
+  const supported = assessed.filter(isSupported);
+  const substantiated = supported.filter((entry) => proofOf(entry).length > 0);
+  const substantiatedRatio = supported.length ? round(substantiated.length / supported.length) : 0;
+
+  const transferabilityNotes: TransferabilityNote[] = [];
+  for (const entry of supported) {
+    const natural: readonly EvidenceTier[] = P.naturalProofTiers[entry.requirement.expectedEvidence];
+    if (!entry.cited.length || entry.cited.some((item) => natural.includes(item.tier))) continue;
+    const strongest = entry.cited.reduce((best, item) => (tierRank(item.tier) < tierRank(best) ? item.tier : best), entry.cited[0].tier);
+    const basis: TransferabilityBasis = strongest === "CLAIMED_SKILL" || strongest === "UNVERIFIED" ? "CLAIM_ONLY" : strongest;
+    transferabilityNotes.push({
+      requirementId: entry.requirement.id,
+      evidenceIds: entry.cited.filter((item) => item.tier === strongest).map((item) => item.id),
+      strongestTier: strongest,
+      basis,
+      text: transferabilityText(language, basis, entry.requirement.text),
+    });
+  }
+
+  return { score, band: competitivenessBand(score, substantiatedRatio), substantiatedRatio, transferabilityNotes, compensations };
+}
+
+/**
+ * Readiness from the non-barrier gaps: compensated gaps never block; an
+ * uncompensated CRITICAL + NON_BRIDGEABLE gap, a high weighted gap load, or
+ * several uncompensated CRITICAL gaps mean SIGNIFICANT_GAPS.
+ */
+export function evaluateReadiness(
+  eligibility: EligibilityDimension,
+  fit: FitDimension,
+  competitiveness: CompetitivenessDimension,
+  assessed: readonly AssessedRequirement[],
+): ReadinessDimension {
+  const compensated = new Set(competitiveness.compensations.map((item) => item.requirementId));
+  const gaps = assessed.filter(isGap);
+  const open = gaps.filter((entry) => !compensated.has(entry.requirement.id));
+  const load = fit.assessedWeight
+    ? open.reduce((sum, entry) => sum + entry.requirement.weight * P.severityLoad[entry.match.gapSeverity], 0) / fit.assessedWeight
+    : 0;
+  const gapLoad = round(load);
+  const critical = open.filter((entry) => entry.match.gapSeverity === "CRITICAL");
+  const nonBridgeable = open.filter((entry) => entry.match.gapResolution === "NON_BRIDGEABLE");
+  const ids = (entries: readonly Assessed[]) => entries.map((entry) => entry.requirement.id);
+  const compensatedGaps = gaps.filter((entry) => compensated.has(entry.requirement.id));
+  const base = {
+    gapLoad,
+    criticalGapIds: ids(critical),
+    nonBridgeableGapIds: ids(nonBridgeable),
+    compensatedGapIds: ids(compensatedGaps),
+    compensatedMandatoryGapIds: ids(compensatedGaps.filter((entry) => entry.requirement.priority === "MANDATORY")),
+  };
+
+  if (eligibility.status === "INELIGIBLE") return { status: "BLOCKED", ...base };
+  const severeNonBridgeable = nonBridgeable.some((entry) => entry.match.gapSeverity !== "MINOR");
+  if (fit.band === "LOW" || severeNonBridgeable || gapLoad >= P.significantGapLoad || critical.length >= P.significantCriticalGapCount) {
+    return { status: "SIGNIFICANT_GAPS", ...base };
+  }
+  const unknownMandatory = gaps.some((entry) => entry.match.status === "UNKNOWN" && entry.requirement.priority === "MANDATORY");
+  // A compensated mandatory requirement is still not met as written: never READY_NOW.
+  if (fit.band === "HIGH" && open.every((entry) => entry.match.gapSeverity === "MINOR") && !unknownMandatory && !base.compensatedMandatoryGapIds.length) {
+    return { status: "READY_NOW", ...base };
+  }
+  return { status: "NEEDS_TARGETED_PREP", ...base };
+}
+
+/** Compensation never makes a knockout PASS: a screener reads the requirement as written. */
+function knockoutOutcome(entry: Assessed): KnockoutOutcome {
+  switch (entry.match.status) {
+    case "MET":
+    case "NOT_APPLICABLE":
+      return "PASS";
+    case "MISSING":
+      return "FAIL";
+    case "UNKNOWN":
+      return "UNKNOWN";
+    case "PARTIALLY_MET":
+      return "AT_RISK";
+  }
+}
+
+/**
+ * Knockout / ATS screening RISK. DISQUALIFIERs are not screening checks: a
+ * proven barrier is Eligibility's (INELIGIBLE -> DO_NOT_APPLY), an unverified
+ * one is listed as unresolved. Without the form, status is UNKNOWN
+ * (FORM_UNAVAILABLE) and the likely knockouts are the mandatory years /
+ * qualification conditions. Screening never rejects.
+ */
+export function evaluateScreening(
+  all: readonly AssessedRequirement[],
+  eligibility: EligibilityDimension,
+  applicationForm: ApplicationFormInput | null,
+  language: EvaluationLanguage,
+): ScreeningAssessment {
+  const formIds = applicationForm ? new Set(applicationForm.knockoutRequirementIds) : null;
+  const inScope = formIds ? all.filter((entry) => formIds.has(entry.requirement.id)) : all;
+  const candidates = inScope.filter((entry) =>
+    !isDisqualifier(entry.requirement) &&
+    (formIds !== null || (entry.requirement.priority === "MANDATORY" && (entry.requirement.experience !== null || entry.requirement.qualification !== null)))
+  );
+  const knockoutChecks: KnockoutCheck[] = candidates.map((entry) => ({
+    requirementId: entry.requirement.id,
+    outcome: knockoutOutcome(entry),
+    confirmedByForm: formIds !== null,
+  }));
+  const eligibilityConditionIds = inScope.filter((entry) => isDisqualifier(entry.requirement)).map((entry) => entry.requirement.id);
+  const unverifiedConditions = new Set(eligibility.unresolvedRequirementIds);
+  const checkIds = (...outcomes: KnockoutOutcome[]) => knockoutChecks.filter((check) => outcomes.includes(check.outcome)).map((check) => check.requirementId);
+  const riskRequirementIds = checkIds("AT_RISK", "FAIL");
+  const unresolvedRequirementIds = [...checkIds("UNKNOWN"), ...eligibilityConditionIds.filter((id) => unverifiedConditions.has(id))];
+
+  const unknownReasons: ScreeningUnknownReason[] = [];
+  if (!applicationForm) unknownReasons.push("FORM_UNAVAILABLE");
+  if (unresolvedRequirementIds.length) unknownReasons.push("CONDITION_UNVERIFIED");
+  const status: ScreeningStatus = !applicationForm
+    ? "UNKNOWN"
+    : checkIds("FAIL").length
+      ? "LIKELY_FILTERED"
+      : unresolvedRequirementIds.length
+        ? "UNKNOWN"
+        : riskRequirementIds.length
+          ? "AT_RISK"
+          : "LIKELY_PASS";
+
+  const ar = language === "ar";
+  const parts: string[] = [];
+  if (!applicationForm) {
+    parts.push(ar
+      ? "أسئلة الفرز في نموذج التقديم غير متوفرة، لذا نتيجة الفرز غير معروفة؛ هذا ليس رفضاً. الشروط المدرجة هي الأكثر احتمالاً أن تُفرز عليها الطلبات."
+      : "The application form's screening questions are not available, so the screening outcome is unknown; this is not a rejection. The listed requirements are the most likely knockout filters.");
+  } else {
+    parts.push({
+      LIKELY_PASS: ar ? "من المرجح أن يجتاز طلبك أسئلة الفرز في النموذج." : "Your application is likely to pass the form's screening questions.",
+      AT_RISK: ar ? "قد تُفرز بعض إجاباتك في النموذج؛ وضّح كيف تستوفي هذه الشروط." : "Some answers on the form may be screened out; make clear how you meet these conditions.",
+      LIKELY_FILTERED: ar ? "من المرجح أن يُستبعد الطلب عند أحد أسئلة الفرز في النموذج، لكن هذا خطر فرز وليس شرطاً إقصائياً مثبتاً." : "The application is likely to be filtered out on one of the form's screening questions; this is a screening risk, not a proven disqualifier.",
+      UNKNOWN: ar ? "لا يمكن تقدير نتيجة الفرز لأن ملفك لا يؤكد بعض ما يسأل عنه النموذج؛ هذا ليس رفضاً." : "The screening outcome cannot be assessed because your profile does not confirm some of what the form asks; this is not a rejection.",
+    }[status]);
+  }
+  if (unresolvedRequirementIds.length) {
+    parts.push(ar ? "أكّد الشروط غير المذكورة في ملفك قبل التقديم." : "Confirm the conditions your profile does not state before applying.");
+  }
+  if (eligibilityConditionIds.length) {
+    parts.push(ar ? "الشروط الإقصائية تُقيَّم في الأهلية وليس هنا." : "Eligibility barriers are assessed under Eligibility, not here.");
+  }
+  return {
+    status,
+    applicationFormKnown: applicationForm !== null,
+    unknownReasons,
+    knockoutChecks,
+    riskRequirementIds,
+    unresolvedRequirementIds,
+    eligibilityConditionIds,
+    explanation: parts.join(" "),
+  };
+}
+
+type DecisionContext = {
+  eligibility: EligibilityDimension;
+  competitiveness: CompetitivenessDimension;
+  readiness: ReadinessDimension;
+  screening: ScreeningAssessment;
+};
+
+/**
+ * The decision.
+ * - DO_NOT_APPLY only from a proven barrier (Eligibility INELIGIBLE). Neither
+ *   screening nor any non-barrier gap can produce it.
+ * - IMPROVE_FIRST through severity and resolution (uncompensated CRITICAL, or
+ *   SIGNIFICANT_GAPS), never merely because a gap is MANDATORY.
+ * - APPLY_NOW needs everything explicit: eligible, READY_NOW, competitive, no
+ *   compensated MANDATORY gap, and no at-risk or unresolved likely knockout.
+ * - Otherwise APPLY_WITH_CONDITIONS (unresolved conditions, compensated gaps,
+ *   screening risk, targeted gaps).
+ */
+export function decide({ eligibility, competitiveness, readiness, screening }: DecisionContext): Decision {
+  if (eligibility.status === "INELIGIBLE") return "DO_NOT_APPLY";
+  if (readiness.status === "SIGNIFICANT_GAPS" || competitiveness.band === "WEAK" || readiness.criticalGapIds.length > 0) return "IMPROVE_FIRST";
+  const screeningClear = screening.riskRequirementIds.length === 0 && screening.unresolvedRequirementIds.length === 0;
+  if (
+    eligibility.status === "ELIGIBLE" &&
+    readiness.status === "READY_NOW" &&
+    readiness.compensatedMandatoryGapIds.length === 0 &&
+    (competitiveness.band === "STRONG" || competitiveness.band === "COMPETITIVE") &&
+    screeningClear
+  ) {
+    return "APPLY_NOW";
+  }
+  return "APPLY_WITH_CONDITIONS";
+}
+
+// ---------------------------------------------------------------------------
+// Explanation (grounded: ids come from validated inputs, text from templates,
+// requirement text, verbatim evidence excerpts, and verbatim gap notes only)
+// ---------------------------------------------------------------------------
+function buildStrengths(assessed: readonly Assessed[], language: EvaluationLanguage): DecisionStrength[] {
+  const rows = assessed
+    .filter(isSupported)
+    .map((entry) => ({ entry, proof: proofOf(entry) }))
+    .filter((row) => row.proof.length > 0);
+  // MET before PARTIALLY_MET, then by priority, then heavier first; posting order otherwise (stable sort).
+  rows.sort((a, b) =>
+    (a.entry.match.status === "MET" ? 0 : 1) - (b.entry.match.status === "MET" ? 0 : 1) ||
+    PRIORITY_RANK[a.entry.requirement.priority] - PRIORITY_RANK[b.entry.requirement.priority] ||
+    b.entry.requirement.weight - a.entry.requirement.weight
+  );
+  return rows.map(({ entry, proof }) => {
+    const excerpts = listOf(language, proof.map((item) => quote(language, item.sourceExcerpt)));
+    const req = quote(language, entry.requirement.text);
+    const met = entry.match.status === "MET";
+    return {
+      requirementId: entry.requirement.id,
+      evidenceIds: proof.map((item) => item.id),
+      text:
+        language === "ar"
+          ? `${met ? "تستوفي" : "تستوفي جزئياً"} ${req}، والدليل: ${excerpts}`
+          : `${met ? "Meets" : "Partly meets"} ${req}, shown by: ${excerpts}`,
+    };
+  });
+}
+
+const STATUS_LABEL: Record<EvaluationLanguage, Record<GapStatus | "COMPENSATED", string>> = {
+  en: { MISSING: "missing", PARTIALLY_MET: "partly met", UNKNOWN: "not stated", COMPENSATED: "offset, not met" },
+  ar: { MISSING: "غير مستوفى", PARTIALLY_MET: "مستوفى جزئياً", UNKNOWN: "غير مذكور", COMPENSATED: "معوَّض وغير مستوفى" },
+};
+
+/** One remediation step per gap, bound to its requirementId, verbatim gapNote, and cited evidence. */
+export function buildActionItems(
+  all: readonly AssessedRequirement[],
+  eligibility: EligibilityDimension,
+  competitiveness: CompetitivenessDimension,
+  language: EvaluationLanguage,
+): DecisionActionItem[] {
+  const blocking = new Set(eligibility.blockingRequirementIds);
+  const compensated = new Set(competitiveness.compensations.map((item) => item.requirementId));
+  // When the posting excludes the candidate, other gaps are moot: only the barrier is listed.
+  const rows = all.filter(isGap).filter((entry) => eligibility.status !== "INELIGIBLE" || blocking.has(entry.requirement.id));
+  const rank = (entry: GapEntry) =>
+    isDisqualifier(entry.requirement) ? 0 : compensated.has(entry.requirement.id) ? 10 : 1 + SEVERITY_RANK[entry.match.gapSeverity];
+  rows.sort((a, b) => rank(a) - rank(b) || b.requirement.weight - a.requirement.weight);
+
+  return rows.map((entry) => {
+    const { status, gapNote } = entry.match;
+    const isCompensated = compensated.has(entry.requirement.id);
+    const kind: ActionItemKind = isDisqualifier(entry.requirement)
+      ? "RESOLVE_CONDITION"
+      : status === "UNKNOWN"
+        ? "CLARIFY"
+        : isCompensated
+          ? "FRAME_COMPENSATION"
+          : status === "PARTIALLY_MET" && proofOf(entry).length === 0
+            ? "PROVE_CLAIM"
+            : "CLOSE_GAP";
+    const label = STATUS_LABEL[language][isCompensated ? "COMPENSATED" : status];
+    return {
+      requirementId: entry.requirement.id,
+      status,
+      kind,
+      priority: entry.requirement.priority,
+      weight: entry.requirement.weight,
+      gapSeverity: entry.match.gapSeverity,
+      gapResolution: entry.match.gapResolution,
+      compensated: isCompensated,
+      gapNote,
+      linkedEvidenceIds: [...entry.match.matchedEvidenceIds],
+      text: `${quote(language, entry.requirement.text)} (${label}): ${gapNote}`,
+    };
+  });
+}
+
+function buildGapAnalysis(all: readonly Assessed[], competitiveness: CompetitivenessDimension): GapAnalysisEntry[] {
+  const compensated = new Set(competitiveness.compensations.map((item) => item.requirementId));
+  return all.filter(isGap).map((entry) => ({
+    requirementId: entry.requirement.id,
+    priority: entry.requirement.priority,
+    weight: entry.requirement.weight,
+    status: entry.match.status,
+    gapSeverity: entry.match.gapSeverity,
+    gapResolution: entry.match.gapResolution,
+    requirementSpecificStrength: entry.match.requirementSpecificStrength,
+    postingSnippet: entry.requirement.sourceSnippet,
+    gapNote: entry.match.gapNote,
+    linkedEvidenceIds: [...entry.match.matchedEvidenceIds],
+    minYears: entry.requirement.experience?.minYears ?? null,
+    experienceType: entry.requirement.experience?.experienceType ?? null,
+    actualWorkYears: entry.match.actualWorkYears,
+    equivalentAppliedYears: entry.match.equivalentAppliedYears,
+    fulfilledYears: fulfilledYears(entry),
+    compensated: compensated.has(entry.requirement.id),
+  }));
+}
+
+function buildLinkedEvidence(all: readonly Assessed[], evidence: readonly CandidateEvidenceItem[]): LinkedEvidence[] {
+  return evidence.flatMap((item) => {
+    const requirementIds = all.filter((entry) => entry.match.matchedEvidenceIds.includes(item.id)).map((entry) => entry.requirement.id);
+    if (!requirementIds.length) return [];
+    return [{
+      evidenceId: item.id,
+      tier: item.tier,
+      sourceField: item.sourceField,
+      sourceExcerpt: item.sourceExcerpt,
+      isSubstantiated: item.isSubstantiated,
+      period: item.period,
+      requirementIds,
+    }];
+  });
+}
+
+const REASON_TEXT: Record<EvaluationLanguage, Record<DecisionReasonCode, (items: string) => string>> = {
+  en: {
+    BARRIER_NOT_MET: (items) => `The posting excludes candidates who do not meet: ${items}.`,
+    CONDITION_UNRESOLVED: (items) => `Explicit conditions your profile does not yet confirm: ${items}. This is missing information, not a rejection.`,
+    CRITICAL_GAP: (items) => `Critical gaps that nothing in your profile offsets: ${items}.`,
+    NON_BRIDGEABLE_GAP: (items) => `Gaps that cannot realistically be closed before applying: ${items}.`,
+    HIGH_GAP_LOAD: (items) => `Too many weighted gaps remain open: ${items}.`,
+    LOW_FIT: (items) => `Your profile covers too little of what the role asks for; the largest open gaps: ${items}.`,
+    WEAK_EVIDENCE: (items) => `These are supported only by claims, not by described use: ${items}.`,
+    GAP_COMPENSATED: (items) => `Not met as written, but offset by other proof in your profile: ${items}. Make the case for it explicitly in your application.`,
+    SCREENING_RISK: (items) => `A screening filter may stop the application on: ${items}. This is a risk, not a disqualification.`,
+    SCREENING_UNRESOLVED: (items) => `Likely screening questions your profile does not answer yet: ${items}.`,
+    TARGETED_GAPS: (items) => `Address these in your application: ${items}.`,
+    CORE_REQUIREMENTS_PROVEN: (items) => `You meet the core requirements with proven evidence: ${items}.`,
+  },
+  ar: {
+    BARRIER_NOT_MET: (items) => `يستبعد الإعلان من لا يستوفي: ${items}.`,
+    CONDITION_UNRESOLVED: (items) => `شروط صريحة لم يؤكدها ملفك بعد: ${items}. هذه معلومات ناقصة وليست رفضاً.`,
+    CRITICAL_GAP: (items) => `فجوات جوهرية لا يعوّضها شيء في ملفك: ${items}.`,
+    NON_BRIDGEABLE_GAP: (items) => `فجوات يصعب سدّها قبل التقديم: ${items}.`,
+    HIGH_GAP_LOAD: (items) => `ما زالت فجوات كثيرة مفتوحة: ${items}.`,
+    LOW_FIT: (items) => `يغطي ملفك قدراً قليلاً مما تطلبه الوظيفة؛ أكبر الفجوات: ${items}.`,
+    WEAK_EVIDENCE: (items) => `هذه مدعومة بادعاءات فقط دون استخدام موصوف: ${items}.`,
+    GAP_COMPENSATED: (items) => `غير مستوفاة كما وردت، لكنها معوَّضة بأدلة أخرى في ملفك: ${items}. وضّح ذلك صراحةً في طلبك.`,
+    SCREENING_RISK: (items) => `قد يوقف الفرز الأولي طلبك عند: ${items}. هذا خطر وليس استبعاداً.`,
+    SCREENING_UNRESOLVED: (items) => `أسئلة فرز محتملة لا يجيب عنها ملفك بعد: ${items}.`,
+    TARGETED_GAPS: (items) => `عالج هذه النقاط في طلبك: ${items}.`,
+    CORE_REQUIREMENTS_PROVEN: (items) => `تستوفي المتطلبات الأساسية بأدلة مثبتة: ${items}.`,
+  },
+};
+
+function buildReasons(
+  decision: Decision,
+  context: DecisionContext & { fit: FitDimension },
+  all: readonly Assessed[],
+  language: EvaluationLanguage,
+): DecisionReason[] {
+  const byId = new Map(all.map((entry) => [entry.requirement.id, entry]));
+  const reasons: DecisionReason[] = [];
+  const add = (code: DecisionReasonCode, requirementIds: string[], evidenceIds?: string[]) => {
+    if (!requirementIds.length) return;
+    const items = listOf(language, requirementIds.map((id) => quote(language, byId.get(id)!.requirement.text)));
+    reasons.push({
+      code,
+      requirementIds,
+      evidenceIds: evidenceIds ?? unique(requirementIds.flatMap((id) => byId.get(id)!.match.matchedEvidenceIds)),
+      text: REASON_TEXT[language][code](items),
+    });
+  };
+  const { eligibility, competitiveness, readiness, screening, fit } = context;
+
+  if (eligibility.status === "INELIGIBLE") {
+    add("BARRIER_NOT_MET", eligibility.blockingRequirementIds);
+    return reasons;
+  }
+  add("CONDITION_UNRESOLVED", eligibility.unresolvedRequirementIds);
+  add("CRITICAL_GAP", readiness.criticalGapIds);
+  add("NON_BRIDGEABLE_GAP", readiness.nonBridgeableGapIds.filter((id) => !readiness.criticalGapIds.includes(id)));
+
+  const compensatedIds = new Set(readiness.compensatedGapIds);
+  const openSevere = all
+    .filter((entry) => !isDisqualifier(entry.requirement) && isGap(entry) && !compensatedIds.has(entry.requirement.id))
+    .filter((entry) => entry.match.gapSeverity === "MODERATE" || entry.match.gapSeverity === "CRITICAL")
+    .map((entry) => entry.requirement.id);
+  if (readiness.gapLoad >= P.significantGapLoad) add("HIGH_GAP_LOAD", openSevere);
+  if (fit.band === "LOW") add("LOW_FIT", openSevere);
+  if (competitiveness.band === "WEAK" || competitiveness.substantiatedRatio < P.substantiatedRatioForCompetitive) {
+    add("WEAK_EVIDENCE", all.filter((entry) => !isDisqualifier(entry.requirement) && isSupported(entry) && proofOf(entry).length === 0).map((entry) => entry.requirement.id));
+  }
+  for (const compensation of competitiveness.compensations) {
+    add("GAP_COMPENSATED", [compensation.requirementId], compensation.evidenceIds);
+  }
+  add("SCREENING_RISK", screening.riskRequirementIds);
+  // Unverified barriers are already CONDITION_UNRESOLVED (Eligibility): not repeated as screening.
+  add("SCREENING_UNRESOLVED", screening.unresolvedRequirementIds.filter((id) => !eligibility.unresolvedRequirementIds.includes(id)));
+  if (decision === "APPLY_WITH_CONDITIONS") {
+    add("TARGETED_GAPS", openSevere.filter((id) => !readiness.criticalGapIds.includes(id) && !readiness.nonBridgeableGapIds.includes(id)));
+  }
+  if (decision === "APPLY_NOW") {
+    const core = all.filter((entry) => entry.requirement.priority === "MANDATORY" && entry.match.status === "MET" && proofOf(entry).length > 0);
+    add("CORE_REQUIREMENTS_PROVEN", core.map((entry) => entry.requirement.id), unique(core.flatMap((entry) => proofOf(entry).map((item) => item.id))));
+  }
+  return reasons;
+}
+
+function buildHeadline(
+  decision: Decision,
+  eligibility: EligibilityDimension,
+  readiness: ReadinessDimension,
+  actionItems: readonly DecisionActionItem[],
+  requirementsById: ReadonlyMap<string, JobRequirement>,
+  language: EvaluationLanguage,
+): string {
+  const ar = language === "ar";
+  const textOf = (id: string) => quote(language, requirementsById.get(id)!.text);
+  const open = actionItems.filter((item) => item.priority !== "DISQUALIFIER" && !item.compensated).length;
+  const offset = readiness.compensatedGapIds.length;
+  switch (decision) {
+    case "DO_NOT_APPLY":
+      return ar
+        ? `لا يُنصح بالتقديم: الإعلان يستبعد من لا يستوفي ${textOf(eligibility.blockingRequirementIds[0])}.`
+        : `Do not apply: the posting excludes candidates who do not meet ${textOf(eligibility.blockingRequirementIds[0])}.`;
+    case "IMPROVE_FIRST":
+      return ar ? `حسّن ملفك أولاً: ${open} من متطلبات الوظيفة تحتاج إلى معالجة قبل التقديم.` : `Improve first: ${open} of the job's requirements need work before you apply.`;
+    case "APPLY_WITH_CONDITIONS":
+      if (eligibility.status === "UNRESOLVED_CONDITIONS") {
+        return ar
+          ? `قدّم بعد التأكد من الشرط: ${textOf(eligibility.unresolvedRequirementIds[0])}.`
+          : `Apply once you confirm the condition: ${textOf(eligibility.unresolvedRequirementIds[0])}.`;
+      }
+      if (readiness.compensatedMandatoryGapIds.length) {
+        return ar
+          ? `يمكنك التقديم بشروط: لا تستوفي ${textOf(readiness.compensatedMandatoryGapIds[0])} كما ورد، لكن أدلتك تعوّضه؛ وضّح ذلك في طلبك.`
+          : `You can apply with conditions: you do not meet ${textOf(readiness.compensatedMandatoryGapIds[0])} as written, but your evidence offsets it; make that case in your application.`;
+      }
+      return ar ? `يمكنك التقديم مع معالجة ${open} من الفجوات في طلبك.` : `You can apply; address ${open} gap(s) in your application.`;
+    case "APPLY_NOW":
+      if (offset) {
+        return ar
+          ? `قدّم الآن: تستوفي المتطلبات الأساسية، وأدلتك تعوّض ${offset} من الفجوات.`
+          : `Apply now: you meet the core requirements, and your evidence offsets ${offset} gap(s).`;
+      }
+      return ar ? "قدّم الآن: تستوفي المتطلبات الأساسية بأدلة مثبتة." : "Apply now: you meet the core requirements with proven evidence.";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Output self-check: every id in the result must trace back to the inputs.
+// Run on every result; a violation is a bug in this module, never shipped.
+// ---------------------------------------------------------------------------
+export function findGroundingViolations(
+  result: EvaluationDecisionResult,
+  requirements: readonly JobRequirement[],
+  evidence: readonly CandidateEvidenceItem[],
+  matches: readonly RequirementMatchItem[],
+): string[] {
+  const violations: string[] = [];
+  const requirementsById = new Map(requirements.map((requirement) => [requirement.id, requirement]));
+  const evidenceById = new Map(evidence.map((item) => [item.id, item]));
+  const matchById = new Map(matches.map((match) => [match.requirementId, match]));
+  const cites = (requirementId: string, evidenceId: string) => matchById.get(requirementId)?.matchedEvidenceIds.includes(evidenceId) ?? false;
+  const sameIds = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((id, index) => id === b[index]);
+
+  for (const id of [...result.eligibility.blockingRequirementIds, ...result.eligibility.unresolvedRequirementIds]) {
+    if (requirementsById.get(id)?.priority !== "DISQUALIFIER") violations.push(`eligibility:${id}`);
+  }
+  for (const strength of result.decision.strengths) {
+    const match = matchById.get(strength.requirementId);
+    if (!match || (match.status !== "MET" && match.status !== "PARTIALLY_MET") || !strength.evidenceIds.length) violations.push(`strength:${strength.requirementId}`);
+    for (const id of strength.evidenceIds) {
+      if (!cites(strength.requirementId, id) || !evidenceById.get(id)?.isSubstantiated) violations.push(`strength:${strength.requirementId}:${id}`);
+    }
+  }
+  for (const item of result.decision.actionItems) {
+    const match = matchById.get(item.requirementId);
+    if (!match || match.status !== item.status || match.gapNote === null || match.gapNote !== item.gapNote || !sameIds(item.linkedEvidenceIds, match.matchedEvidenceIds)) {
+      violations.push(`action:${item.requirementId}`);
+    }
+  }
+  for (const entry of result.gapAnalysis) {
+    const match = matchById.get(entry.requirementId);
+    const requirement = requirementsById.get(entry.requirementId);
+    if (
+      !match || !requirement || match.status !== entry.status || match.gapNote !== entry.gapNote ||
+      requirement.sourceSnippet !== entry.postingSnippet || !sameIds(entry.linkedEvidenceIds, match.matchedEvidenceIds)
+    ) {
+      violations.push(`gap:${entry.requirementId}`);
+    }
+  }
+  for (const note of result.competitiveness.transferabilityNotes) {
+    if (!matchById.get(note.requirementId) || !note.evidenceIds.length || note.evidenceIds.some((id) => !cites(note.requirementId, id))) {
+      violations.push(`transferability:${note.requirementId}`);
+    }
+  }
+  for (const compensation of result.competitiveness.compensations) {
+    const requirement = requirementsById.get(compensation.requirementId);
+    if (!requirement || requirement.priority === "DISQUALIFIER" || !compensation.evidenceIds.length) violations.push(`compensation:${compensation.requirementId}`);
+    for (const id of compensation.evidenceIds) {
+      if (!cites(compensation.requirementId, id) || !evidenceById.get(id)?.isSubstantiated) violations.push(`compensation:${compensation.requirementId}:${id}`);
+    }
+    if (compensation.acceptedAlternativeSnippet !== null && matchById.get(compensation.requirementId)?.acceptedAlternativeSnippet !== compensation.acceptedAlternativeSnippet) {
+      violations.push(`compensation:${compensation.requirementId}:alternative`);
+    }
+  }
+  for (const reason of result.decision.reasons) {
+    if (!reason.requirementIds.length || reason.requirementIds.some((id) => !requirementsById.has(id))) violations.push(`reason:${reason.code}`);
+    for (const id of reason.evidenceIds) {
+      if (!reason.requirementIds.some((requirementId) => cites(requirementId, id))) violations.push(`reason:${reason.code}:${id}`);
+    }
+  }
+  for (const check of result.screeningAssessment.knockoutChecks) {
+    if (!requirementsById.has(check.requirementId)) violations.push(`screening:${check.requirementId}`);
+  }
+  for (const linked of result.linkedEvidence) {
+    const item = evidenceById.get(linked.evidenceId);
+    if (!item || item.sourceExcerpt !== linked.sourceExcerpt || !linked.requirementIds.length || linked.requirementIds.some((id) => !cites(id, linked.evidenceId))) {
+      violations.push(`linkedEvidence:${linked.evidenceId}`);
+    }
+  }
+  // Years: re-derived from the verified periods of the cited evidence, independently of Cycle 2.
+  for (const match of matches) {
+    const requirement = requirementsById.get(match.requirementId);
+    if (!requirement) continue;
+    const cited = match.matchedEvidenceIds.flatMap((id) => evidenceById.get(id) ?? []);
+    const expected = computeMatchYears(requirement, match.status, cited);
+    if (expected.actualWorkYears !== match.actualWorkYears || expected.equivalentAppliedYears !== match.equivalentAppliedYears) {
+      violations.push(`years:${match.requirementId}`);
+    }
+  }
+  for (const entry of result.gapAnalysis) {
+    const match = matchById.get(entry.requirementId);
+    if (match && (entry.actualWorkYears !== match.actualWorkYears || entry.equivalentAppliedYears !== match.equivalentAppliedYears)) {
+      violations.push(`gap:${entry.requirementId}:years`);
+    }
+  }
+  // Screening never carries a barrier as a knockout check.
+  for (const check of result.screeningAssessment.knockoutChecks) {
+    if (requirementsById.get(check.requirementId)?.priority === "DISQUALIFIER") violations.push(`screening:${check.requirementId}:barrier`);
+  }
+  return violations;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+export function evaluateDecision(input: EvaluationDecisionInput): EvaluationOutcome {
+  const validated = validateInput(input);
+  if (!validated.ok) return validated;
+  const { language, asOf, requirements, evidence, matches, applicationForm } = validated.value;
+
+  const evidenceById = new Map(evidence.map((item) => [item.id, item]));
+  const matchById = new Map(matches.map((match) => [match.requirementId, match]));
+  const requirementsById = new Map(requirements.map((requirement) => [requirement.id, requirement]));
+  // The match contract guarantees exactly one match per requirement and only known evidence ids.
+  const all: Assessed[] = requirements.map((requirement) => {
+    const match = matchById.get(requirement.id)!;
+    return { requirement, match, cited: match.matchedEvidenceIds.map((id) => evidenceById.get(id)!) };
+  });
+
+  const disqualifiers = all.filter((entry) => isDisqualifier(entry.requirement));
+  // Fit / competitiveness / readiness ignore barriers (eligibility owns them) and NOT_APPLICABLE duties.
+  const assessed = all.filter((entry) => !isDisqualifier(entry.requirement) && entry.match.status !== "NOT_APPLICABLE");
+  if (!assessed.length) {
+    return { ok: false, reason: "no_assessable_requirements", errors: [{ path: "matches", code: "no_assessable_requirements" }] };
+  }
+
+  const eligibility = evaluateEligibility(disqualifiers, language);
+  const fit = evaluateFit(assessed);
+  const competitiveness = evaluateCompetitiveness(assessed, language);
+  const readiness = evaluateReadiness(eligibility, fit, competitiveness, assessed);
+  const screeningAssessment = evaluateScreening(all, eligibility, applicationForm, language);
+  const context = { eligibility, competitiveness, readiness, screening: screeningAssessment };
+  const decision = decide(context);
+  const actionItems = buildActionItems(all, eligibility, competitiveness, language);
+  const explainable: ExplainableDecision = {
+    decision,
+    headline: buildHeadline(decision, eligibility, readiness, actionItems, requirementsById, language),
+    reasons: buildReasons(decision, { ...context, fit }, all, language),
+    strengths: eligibility.status === "INELIGIBLE" ? [] : buildStrengths(assessed, language),
+    actionItems,
+  };
+
+  const result: EvaluationDecisionResult = {
+    contractVersion: EVALUATION_DECISION_CONTRACT_VERSION,
+    language,
+    policy: { version: P.version, calibrationStatus: P.calibrationStatus },
+    experienceAsOf: asOf,
+    eligibility,
+    fit,
+    competitiveness,
+    readiness,
+    screeningAssessment,
+    gapAnalysis: buildGapAnalysis(all, competitiveness),
+    decision: explainable,
+    linkedEvidence: buildLinkedEvidence(all, evidence),
+  };
+  const violations = findGroundingViolations(result, requirements, evidence, matches);
+  if (violations.length) {
+    return { ok: false, reason: "grounding_violation", errors: violations.map((path) => ({ path, code: "grounding_violation" })) };
+  }
+  return { ok: true, result };
+}

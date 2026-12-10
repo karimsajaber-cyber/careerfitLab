@@ -5,11 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { ARABIC_ACCOUNTANT, ENGLISH_ME_OFFICER } from "./jobRequirementFixtures.mjs";
-import { ARABIC_ACCOUNTANT_CANDIDATE, ENGLISH_ME_CANDIDATE } from "./evidenceMatchingFixtures.mjs";
+import { ARABIC_ACCOUNTANT_CANDIDATE, ENGLISH_ME_CANDIDATE, TEST_AS_OF } from "./evidenceMatchingFixtures.mjs";
 
 const bundled = await build({
   stdin: {
-    contents: ["jobRequirementContract", "evidenceMatchingContract", "evidenceMatchingCore"].map((name) => `export * from "./${name}.ts";`).join("\n"),
+    contents: ["jobRequirementContract", "evidencePeriods", "evidenceMatchingContract", "evidenceMatchingCore"].map((name) => `export * from "./${name}.ts";`).join("\n"),
     resolveDir: path.resolve("supabase/functions/_shared"),
     loader: "ts",
   },
@@ -32,7 +32,7 @@ const SCENARIOS = [
 const CONFIG = { ...m.DEFAULT_EVIDENCE_MATCHING_CONFIGURATION, mode: "on", extractionTimeoutMs: 60, matchingTimeoutMs: 60 };
 
 const inputFor = ({ job, candidate }, overrides = {}) => m.buildEvidenceMatchingInput({
-  storedProfile: candidate.storedProfile, jobDescription: job.jobDescription, requirementParseResult: parseResult(job), language: job.language, ...overrides,
+  storedProfile: candidate.storedProfile, jobDescription: job.jobDescription, requirementParseResult: parseResult(job), language: job.language, asOf: TEST_AS_OF, ...overrides,
 });
 
 function fakeProvider({ evidence, matches }) {
@@ -74,7 +74,7 @@ for (const scenario of SCENARIOS) {
   matches.matches.forEach((match) => seenStatuses.add(match.status));
 
   // UNKNOWN is never treated as MET: the residency condition stays unresolved.
-  const disqualifierId = parseResult(scenario.job).requirements.find((r) => r.isDisqualifier).id;
+  const disqualifierId = parseResult(scenario.job).requirements.find((r) => r.priority === "DISQUALIFIER").id;
   assert.equal(matches.matches.find((match) => match.requirementId === disqualifierId).status, "UNKNOWN");
   assert.deepEqual(summary.unresolvedDisqualifierIds, [disqualifierId]);
   assert.ok(!summary.metRequirementIds.includes(disqualifierId));
@@ -90,6 +90,7 @@ for (const scenario of SCENARIOS) {
   // Matching sees validated evidence (with server ids) and requirement metadata, not raw postings.
   assert.equal(calls.match[0].evidence[0].id, "ev_1");
   assert.ok(!("sourceSnippet" in calls.match[0].requirements[0]));
+  assert.deepEqual(Object.keys(calls.match[0].requirements[0]).sort(), ["acceptedAlternatives", "category", "expectedEvidence", "experience", "id", "priority", "qualification", "text", "weight"]);
   assert.deepEqual(outcome.usage.extraction, { inputTokens: 500, outputTokens: 300, totalTokens: 800 });
 }
 assert.deepEqual([...seenStatuses].sort(), [...m.MATCH_STATUSES].sort(), "fixtures cover all five statuses");
@@ -138,9 +139,9 @@ const withEvidence = (scenario, index, change) => {
   const evidence = clone(scenario.candidate.providerEvidence); Object.assign(evidence[index], change); return { evidence: { evidence } };
 };
 for (const [label, scenario, index, change, reason, code] of [
-  ["invented experience", EN, 0, { sourceExcerpt: "Worked 5 years as M&E Officer at the UN" }, "unverified_evidence_excerpt", "excerpt_not_in_source_field"],
-  ["excerpt from a different field", EN, 5, { sourceExcerpt: "Worked 2 years as M&E Assistant at a local NGO" }, "unverified_evidence_excerpt", "excerpt_not_in_source_field"],
-  ["Arabic paraphrase", AR, 0, { sourceExcerpt: "عملت سنتين محاسبة في شركة تجارية" }, "unverified_evidence_excerpt", "excerpt_not_in_source_field"],
+  ["invented experience", EN, 0, { sourceExcerpt: "Worked 5 years as M&E Officer at the UN", dateText: null }, "unverified_evidence_excerpt", "excerpt_not_in_source_field"],
+  ["excerpt from a different field", EN, 5, { sourceExcerpt: "Worked as M&E Assistant at a local NGO" }, "unverified_evidence_excerpt", "excerpt_not_in_source_field"],
+  ["Arabic paraphrase", AR, 0, { sourceExcerpt: "عملت سنتين محاسبة في شركة تجارية", dateText: null }, "unverified_evidence_excerpt", "excerpt_not_in_source_field"],
   ["skill not in the list", EN, 7, { sourceExcerpt: "Python" }, "unverified_evidence_excerpt", "excerpt_not_in_source_field"],
   ["skills stitched together", EN, 7, { sourceExcerpt: "Excel KoboToolbox" }, "unverified_evidence_excerpt", "excerpt_not_in_source_field"],
   ["skill promoted to DIRECT_WORK", EN, 7, { tier: "DIRECT_WORK" }, "malformed_evidence_response", "skills_entry_must_be_claimed"],
@@ -149,6 +150,14 @@ for (const [label, scenario, index, change, reason, code] of [
   ["extra key", EN, 0, { confidence: 0.9 }, "malformed_evidence_response", "unknown_key"],
   ["provider sets id", EN, 0, { id: "ev_1" }, "malformed_evidence_response", "provider_supplied_server_field"],
   ["provider sets isSubstantiated", EN, 7, { isSubstantiated: true }, "malformed_evidence_response", "provider_supplied_server_field"],
+  // Dates: quoted verbatim from the item's own excerpt, only on dated tiers; the period is the server's.
+  ["provider sets a period", EN, 0, { period: { start: "2019-01", end: "2024-02", months: 62 } }, "malformed_evidence_response", "provider_supplied_server_field"],
+  ["invented start date", EN, 0, { dateText: { start: "January 2019", end: "February 2024" } }, "malformed_evidence_response", "date_text_not_in_excerpt"],
+  ["Arabic date not in the excerpt", AR, 0, { dateText: { start: "كانون الثاني 2020", end: "حتى الآن" } }, "malformed_evidence_response", "date_text_not_in_excerpt"],
+  ["dates on a degree", EN, 5, { dateText: { start: "2022", end: "2022" } }, "malformed_evidence_response", "dates_not_allowed"],
+  ["dates on a claimed skill", EN, 7, { dateText: { start: "Power BI", end: "Power BI" } }, "malformed_evidence_response", "dates_not_allowed"],
+  ["dateText missing", EN, 1, { dateText: undefined }, "malformed_evidence_response", "missing_field"],
+  ["dateText wrong shape", EN, 0, { dateText: { from: "March 2022", end: "February 2024" } }, "malformed_evidence_response", "unknown_key"],
 ]) {
   const { outcome, calls } = await run(scenario, withEvidence(scenario, index, change));
   assert.equal(outcome.reason, reason, label);
@@ -162,9 +171,25 @@ for (const [label, answer] of [["null", null], ["array", []], ["wrong key", { it
 {
   // Direct contract check: isSubstantiated must agree with the tier.
   const profile = inputFor(EN).input.profile;
-  const forged = { contractVersion: m.CANDIDATE_EVIDENCE_CONTRACT_VERSION, evidence: [{ id: "ev_1", sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Power BI", isSubstantiated: true }] };
+  const forged = { contractVersion: m.CANDIDATE_EVIDENCE_CONTRACT_VERSION, asOf: TEST_AS_OF, evidence: [{ id: "ev_1", sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Power BI", isSubstantiated: true, dateText: null, period: null }] };
   const result = m.validateCandidateEvidenceSet(forged, profile);
   assert.equal(result.ok, false); assert.deepEqual(result.errors.map((e) => e.code), ["substantiation_mismatch"]);
+  // The period must be exactly what the server derives from the quoted dates.
+  const work = (period, asOf = TEST_AS_OF) => ({
+    contractVersion: m.CANDIDATE_EVIDENCE_CONTRACT_VERSION,
+    asOf,
+    evidence: [{ id: "ev_1", sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Worked as M&E Assistant at a local NGO from March 2022 to February 2024", isSubstantiated: true, dateText: { start: "March 2022", end: "February 2024" }, period }],
+  });
+  assert.equal(m.validateCandidateEvidenceSet(work({ start: "2022-03", end: "2024-02", months: 24 }), profile).ok, true);
+  assert.deepEqual(m.validateCandidateEvidenceSet(work({ start: "2019-03", end: "2024-02", months: 60 }), profile).errors.map((e) => e.code), ["period_mismatch"], "an inflated period is rejected");
+  assert.deepEqual(m.validateCandidateEvidenceSet(work(null), profile).errors.map((e) => e.code), ["period_mismatch"]);
+  // An end date after asOf proves nothing: the only valid period is null.
+  assert.equal(m.validateCandidateEvidenceSet(work(null, "2023-06"), profile).ok, true);
+  for (const asOf of [null, "2026-13", "26-12", "2026-12-01"]) {
+    assert.ok(m.validateCandidateEvidenceSet(work(null, asOf), profile).errors.some((e) => e.code === "invalid_as_of"), String(asOf));
+  }
+  const noAsOf = work(null); delete noAsOf.asOf;
+  assert.ok(m.validateCandidateEvidenceSet(noAsOf, profile).errors.some((e) => e.code === "missing_field"));
   assert.equal(m.isVerbatimEvidenceExcerpt("QA", "skills", profile), true, "2-character skills are valid excerpts");
   assert.equal(m.isVerbatimEvidenceExcerpt("Ex", "experienceSummary", profile), false, "narrative excerpts need 3+ characters");
 }
@@ -201,9 +226,77 @@ for (const [label, scenario, requirementId, change, reason, code] of [
 }
 {
   // A claimed skill may support PARTIALLY_MET (with a gap note), never MET.
-  const { outcome } = await run(EN, withMatch(EN, "req_5", { status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_8"], gapNote: "Show where you used Power BI." }));
-  assert.equal(outcome.ok, true);
+  const { outcome } = await run(EN, withMatch(EN, "req_5", { status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_8"], requirementSpecificStrength: "WEAK", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", gapNote: "Show where you used Power BI." }));
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
   assert.ok(!outcome.result.summary.metRequirementIds.includes("req_5"));
+}
+
+// ---------------------------------------------------------------------------
+// v1 grading: requirement-specific strength, gap severity / resolution,
+// work vs applied years, accepted alternatives. Each case breaks one rule.
+// ---------------------------------------------------------------------------
+{
+  // Fixture grading round-trips, and the summary surfaces critical gaps.
+  const { outcome } = await run(EN);
+  const req2 = outcome.result.matches.matches.find((match) => match.requirementId === "req_2");
+  assert.deepEqual(
+    [req2.requirementSpecificStrength, req2.gapSeverity, req2.gapResolution, req2.actualWorkYears, req2.equivalentAppliedYears, req2.acceptedAlternativeSnippet],
+    ["MODERATE", "MODERATE", "BRIDGEABLE", 2, 0, null],
+    "24 verified work months; the volunteering (Jun–Nov 2023) overlaps the job and is counted once",
+  );
+  const ev1 = outcome.result.evidence.evidence[0];
+  assert.deepEqual([ev1.dateText, ev1.period], [{ start: "March 2022", end: "February 2024" }, { start: "2022-03", end: "2024-02", months: 24 }]);
+  assert.equal(outcome.result.evidence.asOf, TEST_AS_OF);
+  // Arabic: "من حزيران 2025 حتى الآن" resolves "present" to asOf (19 months); internship آذار–أيار 2025 = 3 months.
+  const ar2 = (await run(AR)).outcome.result.matches.matches.find((match) => match.requirementId === "req_2");
+  assert.deepEqual([ar2.actualWorkYears, ar2.equivalentAppliedYears], [1.5833, 0.25]);
+  assert.deepEqual(outcome.result.summary.criticalGapRequirementIds, ["req_7"]);
+  assert.equal(outcome.result.matches.contractVersion, "requirement-match.v1");
+}
+const gap = (change) => ({ status: "PARTIALLY_MET", gapNote: "Show more.", ...change });
+for (const [label, scenario, requirementId, change, reason, code] of [
+  ["strength on a MISSING match", AR, "req_4", { requirementSpecificStrength: "WEAK" }, "malformed_match_response", "strength_status_mismatch"],
+  ["MET with no strength", EN, "req_1", { requirementSpecificStrength: "NONE" }, "malformed_match_response", "strength_status_mismatch"],
+  ["STRONG on a claimed skill", EN, "req_5", gap({ matchedEvidenceIds: ["ev_8"], requirementSpecificStrength: "STRONG", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE" }), "unsupported_match_claim", "strength_exceeds_evidence"],
+  ["CRITICAL on a nice-to-have", EN, "req_5", gap({ matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "MODERATE", gapSeverity: "CRITICAL", gapResolution: "BRIDGEABLE" }), "malformed_match_response", "severity_exceeds_priority"],
+  ["MODERATE on a nice-to-have", EN, "req_5", gap({ matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "MODERATE", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE" }), "malformed_match_response", "severity_exceeds_priority"],
+  ["CRITICAL on a preferred", AR, "req_4", { gapSeverity: "CRITICAL" }, "malformed_match_response", "severity_exceeds_priority"],
+  ["severity on a MET match", EN, "req_1", { gapSeverity: "MINOR" }, "malformed_match_response", "severity_status_mismatch"],
+  ["no severity on a gap", EN, "req_4", { gapSeverity: "NONE" }, "malformed_match_response", "severity_status_mismatch"],
+  ["resolution without severity", EN, "req_1", { gapResolution: "BRIDGEABLE" }, "malformed_match_response", "resolution_severity_mismatch"],
+  ["COMPENSABLE on a claim", AR, "req_3", { matchedEvidenceIds: ["ev_5"], requirementSpecificStrength: "WEAK", gapResolution: "COMPENSABLE" }, "unsupported_match_claim", "resolution_without_evidence"],
+  ["UNKNOWN not bridgeable", EN, "req_7", { gapResolution: "NON_BRIDGEABLE" }, "malformed_match_response", "unknown_gap_must_be_bridgeable"],
+  ["missing barrier not critical", EN, "req_7", { status: "MISSING", gapSeverity: "MODERATE", gapResolution: "NON_BRIDGEABLE" }, "malformed_match_response", "disqualifier_gap_mismatch"],
+  ["missing barrier called bridgeable", AR, "req_6", { status: "MISSING", gapResolution: "BRIDGEABLE" }, "malformed_match_response", "disqualifier_gap_mismatch"],
+  ["barrier compensated", EN, "req_7", gap({ matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "MODERATE", gapSeverity: "CRITICAL", gapResolution: "COMPENSABLE" }), "malformed_match_response", "disqualifier_not_compensable"],
+  // Years are server-owned: a provider that states any is rejected outright.
+  ["provider states work years", EN, "req_2", { actualWorkYears: 3 }, "malformed_match_response", "provider_supplied_server_field"],
+  ["provider states applied years", AR, "req_2", { equivalentAppliedYears: 0.5 }, "malformed_match_response", "provider_supplied_server_field"],
+  ["provider states null years", EN, "req_3", { actualWorkYears: null, equivalentAppliedYears: null }, "malformed_match_response", "provider_supplied_server_field"],
+  ["MET below minimum years", EN, "req_2", { status: "MET", requirementSpecificStrength: "STRONG", gapSeverity: "NONE", gapResolution: "NONE", gapNote: null }, "unsupported_match_claim", "met_below_min_years"],
+  ["Arabic MET below minimum years", AR, "req_2", { status: "MET", gapSeverity: "NONE", gapResolution: "NONE", gapNote: null }, "unsupported_match_claim", "met_below_min_years"],
+  ["degree MET by work alone", EN, "req_1", { matchedEvidenceIds: ["ev_1"] }, "unsupported_match_claim", "met_without_credential_evidence"],
+  ["invented accepted alternative", EN, "req_2", { acceptedAlternativeSnippet: "or equivalent project experience" }, "invalid_evidence_reference", "unknown_alternative"],
+  ["alternative claimed on MISSING", AR, "req_4", { acceptedAlternativeSnippet: "أو العمل على الحصول عليها" }, "unsupported_match_claim", "alternative_without_evidence"],
+  ["invalid severity", EN, "req_2", { gapSeverity: "SEVERE" }, "malformed_match_response", "invalid_enum"],
+]) {
+  const { outcome } = await run(scenario, withMatch(scenario, requirementId, change));
+  assert.equal(outcome.ok, false, label);
+  assert.equal(outcome.reason, reason, `${label}: ${outcome.validationErrorCodes}`);
+  assert.ok(outcome.validationErrorCodes.includes(code), `${label}: ${outcome.validationErrorCodes}`);
+}
+{
+  // A v0 match (no grading fields) is rejected, not silently upgraded.
+  const v0 = EN.candidate.providerMatches.map(({ requirementId, status, matchedEvidenceIds, rationale, gapNote }) => ({ requirementId, status, matchedEvidenceIds, rationale, gapNote }));
+  const { outcome } = await run(EN, { matches: { matches: v0 } });
+  assert.equal(outcome.reason, "malformed_match_response");
+  assert.ok(outcome.validationErrorCodes.includes("missing_field"));
+}
+{
+  // Severity caps follow priority: MINOR on a nice-to-have and MODERATE on a preferred are fine.
+  const { outcome } = await run(AR, withMatch(AR, "req_4", { gapSeverity: "MODERATE" }));
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  assert.deepEqual(m.MAX_GAP_SEVERITY_BY_PRIORITY, { DISQUALIFIER: "CRITICAL", MANDATORY: "CRITICAL", PREFERRED: "MODERATE", NICE_TO_HAVE: "MINOR" });
 }
 {
   // Coverage: dropping or duplicating a requirement is rejected.
@@ -219,13 +312,102 @@ for (const [label, scenario, requirementId, change, reason, code] of [
 }
 {
   // UNKNOWN is never MET, even if every other requirement is MET.
-  const allMet = EN.candidate.providerMatches.map((match) => match.requirementId === "req_7" ? clone(match) : { ...clone(match), status: "MET", matchedEvidenceIds: ["ev_1"], gapNote: null });
+  const allMet = EN.candidate.providerMatches.map((match) => match.requirementId === "req_7" ? clone(match) : {
+    ...clone(match),
+    status: "MET",
+    matchedEvidenceIds: [match.requirementId === "req_1" ? "ev_6" : "ev_1"],
+    requirementSpecificStrength: "STRONG",
+    gapSeverity: "NONE",
+    gapResolution: "NONE",
+    gapNote: null,
+  });
+  // req_2 cannot be MET: 2 verified years against 3 (met_below_min_years); it stays PARTIALLY_MET.
+  allMet[1] = clone(EN.candidate.providerMatches[1]);
   const { outcome } = await run(EN, { matches: { matches: allMet } });
-  assert.equal(outcome.ok, true);
-  assert.equal(outcome.result.summary.counts.MET, 6);
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  assert.equal(outcome.result.summary.counts.MET, 5);
   assert.equal(outcome.result.summary.counts.UNKNOWN, 1);
   assert.deepEqual(outcome.result.summary.unresolvedDisqualifierIds, ["req_7"]);
   assert.ok(!outcome.result.summary.metRequirementIds.includes("req_7"));
+}
+
+// ---------------------------------------------------------------------------
+// Verified experience periods: deterministic parsing, no guessing, no double counting.
+// ---------------------------------------------------------------------------
+{
+  const read = (text) => m.parseDateText(text);
+  // English, numeric, Arabic Gregorian, Levantine (incl. paired names), Arabic-Indic digits.
+  assert.deepEqual(read("March 2022"), { year: 2022, month: 3 });
+  assert.deepEqual(read("Sept. 2021"), { year: 2021, month: 9 });
+  assert.deepEqual(read("03/2022"), { year: 2022, month: 3 });
+  assert.deepEqual(read("2022-03"), { year: 2022, month: 3 });
+  assert.deepEqual(read("مارس 2022"), { year: 2022, month: 3 });
+  assert.deepEqual(read("آذار 2022"), { year: 2022, month: 3 });
+  assert.deepEqual(read("كانون الثاني 2021"), { year: 2021, month: 1 });
+  assert.deepEqual(read("تشرين الأول ٢٠٢٣"), { year: 2023, month: 10 });
+  assert.deepEqual(read("2020"), { year: 2020, month: null });
+  for (const present of ["present", "Currently", "to date", "حتى الآن", "حالياً"]) assert.equal(read(present), "PRESENT", present);
+  // Unreadable or ambiguous text proves nothing.
+  for (const bad of ["two years", "recently", "2019-2021", "March–June 2022", "كانون 2021", "March 2022 / 04/2022", "1920", ""]) assert.equal(read(bad), null, bad);
+
+  const period = (start, end, asOf = TEST_AS_OF) => m.derivePeriod({ start, end }, asOf);
+  assert.deepEqual(period("January 2021", "December 2021"), { start: "2021-01", end: "2021-12", months: 12 }, "both months count");
+  assert.deepEqual(period("حزيران 2025", "حتى الآن"), { start: "2025-06", end: "2026-12", months: 19 });
+  // Year-only dates take the shortest provable span: 2019 – 2021 proves Dec 2019 – Jan 2021.
+  assert.deepEqual(period("2019", "2021"), { start: "2019-12", end: "2021-01", months: 14 });
+  assert.deepEqual(period("2020", "2020"), { start: "2020-12", end: "2020-12", months: 1 });
+  assert.equal(period("June 2024", "March 2024"), null, "start after end");
+  assert.equal(period("June 2024", "March 2027"), null, "end after asOf");
+  assert.equal(period("present", "June 2024"), null, "start cannot be present");
+  assert.equal(period("sometime in 2020", "two years later"), null);
+  assert.equal(period("March 2022", "February 2024", "bad"), null);
+
+  // Overlapping and adjacent periods merge; applied months inside work months are not added again.
+  const p = (start, end) => ({ start, end, months: 0 });
+  assert.deepEqual(m.experienceYearsFromPeriods([p("2022-01", "2022-12"), p("2022-07", "2023-06")], []), { actualWorkYears: 1.5, equivalentAppliedYears: 0 }, "two concurrent jobs are 18 months, not 24");
+  assert.deepEqual(m.experienceYearsFromPeriods([p("2022-01", "2022-06"), p("2022-07", "2022-12")], []), { actualWorkYears: 1, equivalentAppliedYears: 0 });
+  assert.deepEqual(m.experienceYearsFromPeriods([p("2022-01", "2022-12")], [p("2022-10", "2023-03"), p("2023-01", "2023-06")]), { actualWorkYears: 1, equivalentAppliedYears: 0.5 }, "applied Oct 2022 – Jun 2023 minus the 3 work months");
+  assert.deepEqual(m.experienceYearsFromPeriods([], []), { actualWorkYears: 0, equivalentAppliedYears: 0 });
+}
+{
+  // End to end: an undated job proves 0 years; the match still validates, it just cannot be MET.
+  const undated = withEvidence(EN, 0, { sourceExcerpt: "Worked as M&E Assistant at a local NGO", dateText: null });
+  const { outcome } = await run(EN, undated);
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  assert.equal(outcome.result.evidence.evidence[0].period, null);
+  const req2 = outcome.result.matches.matches.find((match) => match.requirementId === "req_2");
+  assert.deepEqual([req2.actualWorkYears, req2.equivalentAppliedYears], [0, 0.5], "missing dates are never assumed; the non-overlapping volunteering now counts");
+  // A future end date is unverified too.
+  const future = withEvidence(EN, 0, { sourceExcerpt: "Worked as M&E Assistant at a local NGO from March 2022 to February 2024", dateText: { start: "March 2022", end: "February 2024" } });
+  const early = await run(EN, future, { overrides: { asOf: "2023-12" } });
+  assert.equal(early.outcome.result.evidence.evidence[0].period, null);
+  // ...and MET cannot be claimed on unverified years.
+  const metUndated = await run(EN, { ...undated, ...withMatch(EN, "req_2", { status: "MET", requirementSpecificStrength: "STRONG", gapSeverity: "NONE", gapResolution: "NONE", gapNote: null }) });
+  assert.equal(metUndated.outcome.reason, "unsupported_match_claim");
+  assert.deepEqual(metUndated.outcome.validationErrorCodes, ["met_below_min_years"]);
+  // An invalid asOf never reaches the provider.
+  assert.equal(inputFor(EN, { asOf: "2026-13" }).reason, "invalid_request");
+  assert.equal(inputFor(EN, { asOf: undefined }).reason, "invalid_request");
+}
+{
+  // Contract: years must equal what the cited periods prove (Cycle 3 relies on the same check).
+  const { outcome } = await run(EN);
+  const { evidence, matches } = outcome.result;
+  const requirements = parseResult(EN.job).requirements;
+  const tamper = (change) => {
+    const forged = clone(matches);
+    Object.assign(forged.matches[1], change);
+    return m.validateRequirementMatchSet(forged, requirements, evidence.evidence);
+  };
+  assert.equal(tamper({}).ok, true);
+  assert.deepEqual(tamper({ actualWorkYears: 3 }).errors.map((e) => e.code), ["years_mismatch"]);
+  assert.deepEqual(tamper({ equivalentAppliedYears: 0.5 }).errors.map((e) => e.code), ["years_mismatch"], "overlapping volunteering cannot be double-counted");
+  assert.deepEqual(tamper({ actualWorkYears: null, equivalentAppliedYears: null }).errors.map((e) => e.code), ["years_mismatch", "years_mismatch"]);
+  assert.ok(tamper({ actualWorkYears: -1 }).errors.some((e) => e.code === "out_of_range"));
+  // Compensation never fulfills: MET with 2 work years against 3 is refused even when graded COMPENSABLE elsewhere.
+  assert.ok(tamper({ status: "MET", gapSeverity: "NONE", gapResolution: "NONE", gapNote: null }).errors.some((e) => e.code === "met_below_min_years"));
+  const req3 = clone(matches); Object.assign(req3.matches[2], { actualWorkYears: 2, equivalentAppliedYears: 0 });
+  assert.deepEqual(m.validateRequirementMatchSet(req3, requirements, evidence.evidence).errors.map((e) => e.code), ["years_mismatch", "years_mismatch"], "no years on a requirement without minYears");
 }
 
 // ---------------------------------------------------------------------------
