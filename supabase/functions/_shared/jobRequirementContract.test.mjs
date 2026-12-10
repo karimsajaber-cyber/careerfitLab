@@ -105,6 +105,34 @@ assert.ok(codes(c.validateJobRequirementParseResult(result([req({ id: "abc" })])
 assert.ok(codes(c.validateJobRequirementParseResult(result([req(), req()]), jd)).includes("duplicate_id"));
 assert.ok(codes(c.validateJobRequirementParseResult(result(Array.from({ length: 61 }, (_, i) => req({ id: `req_${i + 1}` }))), jd)).includes("too_many_requirements"));
 
+// The fixture postings carry exactly the inputs Cycles 2 / 3 use to separate explicit fulfillment
+// from compensation and screening risk from barriers: minYears + experienceType, the posting's
+// own alternatives (verbatim), and DISQUALIFIER only for explicit exclusions.
+{
+  const fixtures = await import(pathToFileURL(path.resolve("supabase/functions/_shared/jobRequirementFixtures.mjs")).href);
+  const parse = (job) => {
+    const value = { contractVersion: c.JOB_REQUIREMENT_CONTRACT_VERSION, requirements: job.providerRequirements.map((r, i) => ({ id: `req_${i + 1}`, ...r })) };
+    const parsed = c.validateJobRequirementParseResult(value, job.jobDescription);
+    assert.equal(parsed.ok, true, JSON.stringify(parsed));
+    return parsed.value.requirements;
+  };
+  const frontend = parse(fixtures.ENGLISH_FRONTEND_DEVELOPER);
+  assert.deepEqual(frontend[0].experience, { minYears: 2, experienceType: "PROFESSIONAL", domain: frontend[0].experience.domain });
+  assert.deepEqual(frontend[0].acceptedAlternatives.map((a) => a.kind), ["APPLIED_PROJECTS"]);
+  assert.equal(frontend[0].priority, "MANDATORY", "a strict years condition is a screening risk, not a barrier");
+  const accountant = parse(fixtures.ARABIC_ACCOUNTANT);
+  assert.deepEqual([accountant[1].experience.minYears, accountant[1].experience.experienceType, accountant[1].acceptedAlternatives], [2, "UNSPECIFIED", []], "no alternative stated: applied years can only compensate");
+  for (const job of [fixtures.ENGLISH_FRONTEND_DEVELOPER, fixtures.ARABIC_ACCOUNTANT, fixtures.ENGLISH_ME_OFFICER]) {
+    const requirements = parse(job);
+    assert.deepEqual(requirements.filter((r) => r.priority === "DISQUALIFIER").map((r) => r.category), ["eligibility"], "only the explicit exclusion is a barrier");
+    assert.ok(requirements.every((r) => r.experience === null || r.priority !== "DISQUALIFIER"), "a years requirement is never a barrier in the fixtures");
+  }
+  // An alternative the posting does not state can never be added later to turn compensation into fulfillment.
+  const invented = { ...fixtures.ARABIC_ACCOUNTANT.providerRequirements[1], acceptedAlternatives: [{ kind: "APPLIED_PROJECTS", sourceSnippet: "أو خبرة تطبيقية مكافئة" }] };
+  const rejected = c.validateJobRequirementParseResult({ contractVersion: c.JOB_REQUIREMENT_CONTRACT_VERSION, requirements: [{ id: "req_1", ...invented }] }, fixtures.ARABIC_ACCOUNTANT.jobDescription);
+  assert.deepEqual(codes(rejected), ["snippet_not_in_source"]);
+}
+
 // Input validation.
 assert.equal(c.validateJobDescriptionInput(jd).ok, true);
 assert.deepEqual(codes(c.validateJobDescriptionInput("too short")), ["too_short"]);

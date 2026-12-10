@@ -9,33 +9,37 @@
 // Same shape as evidenceMatchingFixtures.mjs: a stored (snake_case) profile,
 // provider evidence (no ids), and provider matches. Every excerpt is verbatim
 // from its profile field. Fictional people.
+// Experience years are never written here: they are derived by the server from
+// the dates each excerpt states (asOf = TEST_AS_OF, "2026-12"). Undated work
+// proves 0 years.
 
-import { graded } from "./evidenceMatchingFixtures.mjs";
+import { extracted, graded } from "./evidenceMatchingFixtures.mjs";
 
 // ---------------------------------------------------------------------------
 // Strong matches (APPLY_NOW)
 // ---------------------------------------------------------------------------
 export const ENGLISH_STRONG_ME_CANDIDATE = {
   storedProfile: {
-    professional_summary: "M&E officer with five years in donor-funded humanitarian programmes.",
+    professional_summary: "M&E officer with six years in donor-funded humanitarian programmes.",
     target_roles: ["Monitoring & Evaluation Officer"],
     skills: ["Excel", "KoboToolbox", "ODK", "Power BI"],
     experience_summary:
-      "Currently living and working in Gaza City as M&E Officer at an international NGO for 5 years, running monitoring and evaluation for ECHO- and USAID-funded projects. Built KoboToolbox and ODK forms for 20 field surveys and wrote monthly donor reports in English. Delivered training sessions for field staff in Arabic.\nBuilt a Power BI dashboard used by the country office to track 40 indicators.",
+      "Currently living and working in Gaza City as M&E Officer at an international NGO since January 2021, running monitoring and evaluation for ECHO- and USAID-funded projects. Built KoboToolbox and ODK forms for 20 field surveys and wrote monthly donor reports in English. Delivered training sessions for field staff in Arabic.\nBuilt a Power BI dashboard used by the country office to track 40 indicators.",
     education_summary: "BSc in Statistics, 2019.",
   },
   providerEvidence: [
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Currently living and working in Gaza City as M&E Officer at an international NGO for 5 years" }, // ev_1
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "running monitoring and evaluation for ECHO- and USAID-funded projects." }, // ev_2
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Built KoboToolbox and ODK forms for 20 field surveys and wrote monthly donor reports in English." }, // ev_3
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Delivered training sessions for field staff in Arabic." }, // ev_4
-    { sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "Built a Power BI dashboard used by the country office to track 40 indicators." }, // ev_5
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "BSc in Statistics, 2019." }, // ev_6
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Excel" }, // ev_7
+    // ev_1: January 2021 – currently = 72 verified months.
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Currently living and working in Gaza City as M&E Officer at an international NGO since January 2021", dateText: { start: "January 2021", end: "Currently" } }),
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "running monitoring and evaluation for ECHO- and USAID-funded projects." }), // ev_2
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Built KoboToolbox and ODK forms for 20 field surveys and wrote monthly donor reports in English." }), // ev_3
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Delivered training sessions for field staff in Arabic." }), // ev_4
+    extracted({ sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "Built a Power BI dashboard used by the country office to track 40 indicators." }), // ev_5
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "BSc in Statistics, 2019." }), // ev_6
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Excel" }), // ev_7
   ],
   providerMatches: [
     graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_6"], requirementSpecificStrength: "STRONG", rationale: "BSc in Statistics.", gapNote: null }),
-    graded({ requirementId: "req_2", status: "MET", matchedEvidenceIds: ["ev_1", "ev_2"], requirementSpecificStrength: "STRONG", actualWorkYears: 5, equivalentAppliedYears: 0, rationale: "Five years of M&E on ECHO- and USAID-funded projects.", gapNote: null }),
+    graded({ requirementId: "req_2", status: "MET", matchedEvidenceIds: ["ev_1", "ev_2"], requirementSpecificStrength: "STRONG", rationale: "Six verified years of M&E on ECHO- and USAID-funded projects.", gapNote: null }),
     graded({ requirementId: "req_3", status: "MET", matchedEvidenceIds: ["ev_3", "ev_7"], requirementSpecificStrength: "STRONG", rationale: "Built KoboToolbox and ODK forms at work.", gapNote: null }),
     graded({ requirementId: "req_4", status: "MET", matchedEvidenceIds: ["ev_3", "ev_4"], requirementSpecificStrength: "STRONG", rationale: "Writes donor reports in English and trains staff in Arabic.", gapNote: null }),
     graded({ requirementId: "req_5", status: "MET", matchedEvidenceIds: ["ev_5"], requirementSpecificStrength: "STRONG", rationale: "Built a Power BI dashboard.", gapNote: null }),
@@ -46,22 +50,23 @@ export const ENGLISH_STRONG_ME_CANDIDATE = {
 
 export const ARABIC_STRONG_ACCOUNTANT_CANDIDATE = {
   storedProfile: {
-    professional_summary: "محاسب بخبرة أربع سنوات في الشركات التجارية.",
+    professional_summary: "محاسب بخبرة ست سنوات في الشركات التجارية.",
     target_roles: ["محاسب/ة مالي/ة"],
     skills: ["Excel", "QuickBooks"],
     experience_summary:
-      "أعمل منذ أربع سنوات محاسباً في شركة توزيع في نابلس، حيث أسكن مع عائلتي، وأحمل هوية فلسطينية.\nأعددت القيود اليومية والتسويات البنكية الشهرية والتقارير المالية الربعية باستخدام QuickBooks وExcel.",
+      "أعمل محاسباً في شركة توزيع في نابلس من كانون الثاني 2021 حتى الآن، حيث أسكن مع عائلتي، وأحمل هوية فلسطينية.\nأعددت القيود اليومية والتسويات البنكية الشهرية والتقارير المالية الربعية باستخدام QuickBooks وExcel.",
     education_summary: "بكالوريوس محاسبة من جامعة النجاح الوطنية، 2020. أعمل حالياً على التحضير لامتحان CPA.",
   },
   providerEvidence: [
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "أعمل منذ أربع سنوات محاسباً في شركة توزيع في نابلس، حيث أسكن مع عائلتي، وأحمل هوية فلسطينية." }, // ev_1
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "أعددت القيود اليومية والتسويات البنكية الشهرية والتقارير المالية الربعية باستخدام QuickBooks وExcel." }, // ev_2
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "بكالوريوس محاسبة من جامعة النجاح الوطنية، 2020." }, // ev_3
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "أعمل حالياً على التحضير لامتحان CPA." }, // ev_4
+    // ev_1: كانون الثاني 2021 – حتى الآن = 72 verified months.
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "أعمل محاسباً في شركة توزيع في نابلس من كانون الثاني 2021 حتى الآن، حيث أسكن مع عائلتي، وأحمل هوية فلسطينية.", dateText: { start: "كانون الثاني 2021", end: "حتى الآن" } }),
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "أعددت القيود اليومية والتسويات البنكية الشهرية والتقارير المالية الربعية باستخدام QuickBooks وExcel." }), // ev_2
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "بكالوريوس محاسبة من جامعة النجاح الوطنية، 2020." }), // ev_3
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "أعمل حالياً على التحضير لامتحان CPA." }), // ev_4
   ],
   providerMatches: [
     graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_3"], requirementSpecificStrength: "STRONG", rationale: "بكالوريوس محاسبة.", gapNote: null }),
-    graded({ requirementId: "req_2", status: "MET", matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "STRONG", actualWorkYears: 4, equivalentAppliedYears: 0, rationale: "أربع سنوات محاسباً.", gapNote: null }),
+    graded({ requirementId: "req_2", status: "MET", matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "STRONG", rationale: "ست سنوات محاسباً.", gapNote: null }),
     graded({ requirementId: "req_3", status: "MET", matchedEvidenceIds: ["ev_2"], requirementSpecificStrength: "STRONG", rationale: "يستخدم QuickBooks وExcel في عمله.", gapNote: null }),
     // MET through the alternative the posting itself states ("or working toward it").
     graded({ requirementId: "req_4", status: "MET", matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "MODERATE", acceptedAlternativeSnippet: "أو العمل على الحصول عليها", rationale: "يعمل على التحضير لامتحان CPA، والإعلان يقبل ذلك.", gapNote: null }),
@@ -87,18 +92,19 @@ export const ARABIC_PROVEN_JUNIOR_CANDIDATE = {
     professional_summary: "محاسب مبتدئ.",
     target_roles: ["محاسب/ة مالي/ة"],
     skills: ["Excel"],
-    experience_summary: "عملت سنة محاسباً في مكتب محاسبة، وأعددت القيود اليومية باستخدام Excel.",
+    experience_summary: "عملت محاسباً في مكتب محاسبة من كانون الثاني 2025 إلى كانون الأول 2025، وأعددت القيود اليومية باستخدام Excel.",
     education_summary: "بكالوريوس محاسبة، 2024.",
   },
   providerEvidence: [
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "عملت سنة محاسباً في مكتب محاسبة" }, // ev_1
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "وأعددت القيود اليومية باستخدام Excel." }, // ev_2
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "بكالوريوس محاسبة، 2024." }, // ev_3
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Excel" }, // ev_4
+    // ev_1: 12 verified months (Levantine month names).
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "عملت محاسباً في مكتب محاسبة من كانون الثاني 2025 إلى كانون الأول 2025", dateText: { start: "كانون الثاني 2025", end: "كانون الأول 2025" } }),
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "وأعددت القيود اليومية باستخدام Excel." }), // ev_2
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "بكالوريوس محاسبة، 2024." }), // ev_3
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Excel" }), // ev_4
   ],
   providerMatches: [
     graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_3"], requirementSpecificStrength: "STRONG", rationale: "بكالوريوس محاسبة.", gapNote: null }),
-    graded({ requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "MODERATE", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", actualWorkYears: 1, equivalentAppliedYears: 0, rationale: "سنة من العمل محاسباً.", gapNote: SAME_STATUS_GAPS.req_2 }),
+    graded({ requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "MODERATE", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", rationale: "سنة من العمل محاسباً.", gapNote: SAME_STATUS_GAPS.req_2 }),
     graded({ requirementId: "req_3", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2", "ev_4"], requirementSpecificStrength: "MODERATE", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", rationale: "يستخدم Excel في العمل.", gapNote: SAME_STATUS_GAPS.req_3 }),
     graded({ requirementId: "req_4", status: "MISSING", matchedEvidenceIds: [], gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", rationale: "لا ذكر لـ CPA.", gapNote: SAME_STATUS_GAPS.req_4 }),
     graded({ requirementId: "req_5", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2"], requirementSpecificStrength: "MODERATE", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", rationale: "أعدّ القيود اليومية في العمل.", gapNote: SAME_STATUS_GAPS.req_5 }),
@@ -115,16 +121,16 @@ export const ARABIC_CLAIMED_ONLY_CANDIDATE = {
     education_summary: "بكالوريوس محاسبة، 2024.",
   },
   providerEvidence: [
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "بكالوريوس محاسبة، 2024." }, // ev_1
-    { sourceField: "professionalSummary", tier: "UNVERIFIED", sourceExcerpt: "محاسب لديه خبرة في القيود اليومية والتسويات." }, // ev_2
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Excel" }, // ev_3
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "المحاسبة المالية" }, // ev_4
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "القيود اليومية" }, // ev_5
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "بكالوريوس محاسبة، 2024." }), // ev_1
+    extracted({ sourceField: "professionalSummary", tier: "UNVERIFIED", sourceExcerpt: "محاسب لديه خبرة في القيود اليومية والتسويات." }), // ev_2
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Excel" }), // ev_3
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "المحاسبة المالية" }), // ev_4
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "القيود اليومية" }), // ev_5
   ],
   providerMatches: [
     graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "STRONG", rationale: "بكالوريوس محاسبة.", gapNote: null }),
-    // No work evidence is cited, so no work or applied years can be credited.
-    graded({ requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2", "ev_4"], requirementSpecificStrength: "WEAK", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", actualWorkYears: 0, equivalentAppliedYears: 0, rationale: "يذكر خبرة دون مدة أو جهة.", gapNote: SAME_STATUS_GAPS.req_2 }),
+    // No dated work evidence is cited, so the server derives 0 work and 0 applied years.
+    graded({ requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2", "ev_4"], requirementSpecificStrength: "WEAK", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", rationale: "يذكر خبرة دون مدة أو جهة.", gapNote: SAME_STATUS_GAPS.req_2 }),
     graded({ requirementId: "req_3", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_3"], requirementSpecificStrength: "WEAK", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", rationale: "Excel مذكور كمهارة فقط.", gapNote: SAME_STATUS_GAPS.req_3 }),
     graded({ requirementId: "req_4", status: "MISSING", matchedEvidenceIds: [], gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", rationale: "لا ذكر لـ CPA.", gapNote: SAME_STATUS_GAPS.req_4 }),
     graded({ requirementId: "req_5", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2", "ev_5"], requirementSpecificStrength: "WEAK", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", rationale: "القيود مذكورة كمهارة دون استخدام موصوف.", gapNote: SAME_STATUS_GAPS.req_5 }),
@@ -142,20 +148,21 @@ export const ARABIC_FRESH_GRADUATE_CANDIDATE = {
     target_roles: ["محاسب/ة مالي/ة"],
     skills: ["Excel", "QuickBooks"],
     experience_summary:
-      "تدربت ستة أشهر في مكتب تدقيق في نابلس، مدينتي التي أسكن فيها، وأحمل هوية فلسطينية. شاركت في إعداد القيود اليومية والتسويات البنكية باستخدام Excel.\nأنجزت مشروع تخرج لتصميم نظام محاسبي لشركة صغيرة على QuickBooks.",
+      "تدربت في مكتب تدقيق في نابلس من شباط 2026 إلى تموز 2026، مدينتي التي أسكن فيها، وأحمل هوية فلسطينية. شاركت في إعداد القيود اليومية والتسويات البنكية باستخدام Excel.\nأنجزت مشروع تخرج لتصميم نظام محاسبي لشركة صغيرة على QuickBooks.",
     education_summary: "بكالوريوس محاسبة، 2025، بتقدير جيد جداً.",
   },
   providerEvidence: [
-    { sourceField: "experienceSummary", tier: "HANDS_ON_PRACTICE", sourceExcerpt: "تدربت ستة أشهر في مكتب تدقيق في نابلس، مدينتي التي أسكن فيها، وأحمل هوية فلسطينية." }, // ev_1
-    { sourceField: "experienceSummary", tier: "HANDS_ON_PRACTICE", sourceExcerpt: "شاركت في إعداد القيود اليومية والتسويات البنكية باستخدام Excel." }, // ev_2
-    { sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "أنجزت مشروع تخرج لتصميم نظام محاسبي لشركة صغيرة على QuickBooks." }, // ev_3
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "بكالوريوس محاسبة، 2025، بتقدير جيد جداً." }, // ev_4
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Excel" }, // ev_5
+    // ev_1: شباط – تموز 2026 = 6 verified months (0.5 applied years).
+    extracted({ sourceField: "experienceSummary", tier: "HANDS_ON_PRACTICE", sourceExcerpt: "تدربت في مكتب تدقيق في نابلس من شباط 2026 إلى تموز 2026، مدينتي التي أسكن فيها، وأحمل هوية فلسطينية.", dateText: { start: "شباط 2026", end: "تموز 2026" } }),
+    extracted({ sourceField: "experienceSummary", tier: "HANDS_ON_PRACTICE", sourceExcerpt: "شاركت في إعداد القيود اليومية والتسويات البنكية باستخدام Excel." }), // ev_2
+    extracted({ sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "أنجزت مشروع تخرج لتصميم نظام محاسبي لشركة صغيرة على QuickBooks." }), // ev_3
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "بكالوريوس محاسبة، 2025، بتقدير جيد جداً." }), // ev_4
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "Excel" }), // ev_5
   ],
   providerMatches: [
     graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "STRONG", rationale: "بكالوريوس محاسبة.", gapNote: null }),
     // Six months of internship against two years: the applied years are too few to offset it.
-    graded({ requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "WEAK", gapSeverity: "CRITICAL", gapResolution: "COMPENSABLE", actualWorkYears: 0, equivalentAppliedYears: 0.5, rationale: "لا توجد خبرة عمل؛ التدريب ستة أشهر فقط.", gapNote: "المطلوب سنتان من الخبرة؛ وظيفة محاسب مبتدئ أو تدريب مدفوع طويل يقرّبك من هذا الشرط." }),
+    graded({ requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "WEAK", gapSeverity: "CRITICAL", gapResolution: "COMPENSABLE", rationale: "لا توجد خبرة عمل؛ التدريب ستة أشهر فقط.", gapNote: "المطلوب سنتان من الخبرة؛ وظيفة محاسب مبتدئ أو تدريب مدفوع طويل يقرّبك من هذا الشرط." }),
     graded({ requirementId: "req_3", status: "MET", matchedEvidenceIds: ["ev_2", "ev_3"], requirementSpecificStrength: "MODERATE", rationale: "استخدمت Excel في التدريب وصممت نظاماً على QuickBooks.", gapNote: null }),
     graded({ requirementId: "req_4", status: "MISSING", matchedEvidenceIds: [], gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", rationale: "لا ذكر لـ CPA.", gapNote: "CPA ميزة إضافية؛ اذكري البدء بالتحضير لها إن بدأتِ." }),
     graded({ requirementId: "req_5", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2"], requirementSpecificStrength: "MODERATE", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", rationale: "شاركت في القيود والتسويات خلال التدريب.", gapNote: "وضّحي حجم مسؤوليتك المباشرة عن القيود والتسويات خلال التدريب." }),
@@ -174,15 +181,15 @@ export const ENGLISH_CAREER_SWITCHER_CANDIDATE = {
     education_summary: "BA in Mathematics Education, 2020. Completed a 30-hour online course in monitoring and evaluation basics.",
   },
   providerEvidence: [
-    { sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Taught mathematics for 4 years at a secondary school, tracking student assessment data in Excel." }, // ev_1
-    { sourceField: "experienceSummary", tier: "HANDS_ON_PRACTICE", sourceExcerpt: "Volunteered for 6 months with a local NGO, entering household survey data in KoboToolbox." }, // ev_2
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "BA in Mathematics Education, 2020." }, // ev_3
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "Completed a 30-hour online course in monitoring and evaluation basics." }, // ev_4
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "KoboToolbox" }, // ev_5
+    extracted({ sourceField: "experienceSummary", tier: "DIRECT_WORK", sourceExcerpt: "Taught mathematics for 4 years at a secondary school, tracking student assessment data in Excel." }), // ev_1
+    extracted({ sourceField: "experienceSummary", tier: "HANDS_ON_PRACTICE", sourceExcerpt: "Volunteered for 6 months with a local NGO, entering household survey data in KoboToolbox." }), // ev_2
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "BA in Mathematics Education, 2020." }), // ev_3
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "Completed a 30-hour online course in monitoring and evaluation basics." }), // ev_4
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "KoboToolbox" }), // ev_5
   ],
   providerMatches: [
     graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_3"], requirementSpecificStrength: "MODERATE", rationale: "A bachelor's in a related field.", gapNote: null }),
-    graded({ requirementId: "req_2", status: "MISSING", matchedEvidenceIds: [], gapSeverity: "CRITICAL", gapResolution: "NON_BRIDGEABLE", actualWorkYears: 0, equivalentAppliedYears: 0, rationale: "No M&E work experience is described.", gapNote: "Three years of M&E work are required; an M&E assistant or data officer role on a donor-funded project would build toward it." }),
+    graded({ requirementId: "req_2", status: "MISSING", matchedEvidenceIds: [], gapSeverity: "CRITICAL", gapResolution: "NON_BRIDGEABLE", rationale: "No M&E work experience is described.", gapNote: "Three years of M&E work are required; an M&E assistant or data officer role on a donor-funded project would build toward it." }),
     graded({ requirementId: "req_3", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2", "ev_5"], requirementSpecificStrength: "MODERATE", gapSeverity: "MODERATE", gapResolution: "TRANSFERABLE", rationale: "Entered survey data in KoboToolbox as a volunteer.", gapNote: "Show that you have built or managed KoboToolbox or ODK forms, not only entered data." }),
     graded({ requirementId: "req_4", status: "UNKNOWN", matchedEvidenceIds: [], gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", rationale: "Language levels are not stated.", gapNote: "State your written and spoken English and Arabic levels." }),
     graded({ requirementId: "req_5", status: "MISSING", matchedEvidenceIds: [], gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", rationale: "Power BI is not mentioned.", gapNote: "Power BI is an advantage, not a requirement; a small dashboard project would show it." }),
@@ -201,21 +208,26 @@ export const ENGLISH_PROJECT_BUILDER_CANDIDATE = {
     target_roles: ["Frontend Developer"],
     skills: ["React", "JavaScript", "CSS", "TypeScript"],
     experience_summary:
-      "Based in Ramallah, I completed a 6-month frontend internship at a software studio, building React components for client dashboards. Over the last two years I built and deployed three production React applications for local NGOs, with source code in my portfolio. Wrote all project documentation and client handover guides in English.",
+      "Based in Ramallah, I completed a frontend internship at a software studio from March 2022 to August 2022, building React components for client dashboards. From January 2025 to the present I built and deployed three production React applications for local NGOs, with source code in my portfolio. Wrote all project documentation and client handover guides in English. Between April 2022 and June 2022 I also built a volunteer React site for a youth club.",
     education_summary: "Professional Front-End Developer Certificate from a 12-month accredited programme, 2024. Studied two years of Computer Science before leaving university.",
   },
   providerEvidence: [
-    { sourceField: "experienceSummary", tier: "HANDS_ON_PRACTICE", sourceExcerpt: "Based in Ramallah, I completed a 6-month frontend internship at a software studio, building React components for client dashboards." }, // ev_1
-    { sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "Over the last two years I built and deployed three production React applications for local NGOs, with source code in my portfolio." }, // ev_2
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "Professional Front-End Developer Certificate from a 12-month accredited programme, 2024." }, // ev_3
-    { sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "Studied two years of Computer Science before leaving university." }, // ev_4
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "TypeScript" }, // ev_5
-    { sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "Wrote all project documentation and client handover guides in English." }, // ev_6
-    { sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "JavaScript" }, // ev_7
+    // ev_1: Mar – Aug 2022 internship = 6 verified months.
+    extracted({ sourceField: "experienceSummary", tier: "HANDS_ON_PRACTICE", sourceExcerpt: "Based in Ramallah, I completed a frontend internship at a software studio from March 2022 to August 2022, building React components for client dashboards.", dateText: { start: "March 2022", end: "August 2022" } }),
+    // ev_2: January 2025 – the present = 24 verified months.
+    extracted({ sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "From January 2025 to the present I built and deployed three production React applications for local NGOs, with source code in my portfolio.", dateText: { start: "January 2025", end: "the present" } }),
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "Professional Front-End Developer Certificate from a 12-month accredited programme, 2024." }), // ev_3
+    extracted({ sourceField: "educationSummary", tier: "FORMAL_TRAINING", sourceExcerpt: "Studied two years of Computer Science before leaving university." }), // ev_4
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "TypeScript" }), // ev_5
+    extracted({ sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "Wrote all project documentation and client handover guides in English." }), // ev_6
+    extracted({ sourceField: "skills", tier: "CLAIMED_SKILL", sourceExcerpt: "JavaScript" }), // ev_7
+    // ev_8: Apr – Jun 2022, entirely inside the internship: citing it must add nothing.
+    extracted({ sourceField: "experienceSummary", tier: "APPLIED_PROJECT", sourceExcerpt: "Between April 2022 and June 2022 I also built a volunteer React site for a youth club.", dateText: { start: "April 2022", end: "June 2022" } }),
   ],
   providerMatches: [
-    // Zero paid years: a CRITICAL shortfall on paper, offset by the alternative the posting states.
-    graded({ requirementId: "req_1", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1", "ev_2"], requirementSpecificStrength: "STRONG", gapSeverity: "CRITICAL", gapResolution: "COMPENSABLE", actualWorkYears: 0, equivalentAppliedYears: 2.5, acceptedAlternativeSnippet: "or equivalent applied project experience demonstrated through a portfolio", rationale: "No paid React work, but an internship and two years of shipped React applications in a portfolio.", gapNote: "Lead with the three production applications and the portfolio link; the posting accepts applied project experience in place of professional years." }),
+    // Zero paid years, but 2.5 verified applied years (6 + 24 months) through the
+    // alternative the posting itself states: explicit fulfillment, so MET.
+    graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_1", "ev_2"], requirementSpecificStrength: "STRONG", acceptedAlternativeSnippet: "or equivalent applied project experience demonstrated through a portfolio", rationale: "No paid React work, but an internship and two years of shipped React applications in a portfolio, which the posting accepts in place of professional years.", gapNote: null }),
     // A certificate instead of a degree: MET only because the posting accepts it.
     graded({ requirementId: "req_2", status: "MET", matchedEvidenceIds: ["ev_3"], requirementSpecificStrength: "STRONG", acceptedAlternativeSnippet: "or an equivalent professional certification", rationale: "Holds an accredited professional front-end certificate, which the posting accepts.", gapNote: null }),
     graded({ requirementId: "req_3", status: "MET", matchedEvidenceIds: ["ev_2", "ev_7"], requirementSpecificStrength: "STRONG", rationale: "Shipped three production React applications.", gapNote: null }),

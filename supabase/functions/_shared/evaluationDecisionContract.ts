@@ -7,14 +7,22 @@
 // - Eligibility: only DISQUALIFIER requirements. Proven-missing -> INELIGIBLE;
 //   not proven either way -> UNRESOLVED_CONDITIONS. Never a score.
 // - Fit: weighted coverage of the non-barrier requirements (requirement weight
-//   x fulfillment degree; years requirements use work vs applied years).
+//   x EXPLICIT fulfillment degree; years requirements use verified work years,
+//   plus applied years only where the posting itself accepts them).
 // - Competitiveness: how convincingly the covered part is proven, relative to
 //   what each requirement asks for, with compensation rules applied. Coverage
 //   itself is Fit's job, so it is not counted twice.
 // - Readiness: whether the remaining gaps block applying now, by severity and
 //   resolution (compensated / bridgeable / non-bridgeable).
-// - Screening: likely outcome of knockout filters; UNKNOWN unless the
-//   application form's knockout questions are supplied.
+// - Compensation is never fulfillment: a compensated requirement stays
+//   PARTIALLY_MET / MISSING. It only stops the gap from forcing IMPROVE_FIRST;
+//   a compensated MANDATORY gap still rules out an unconditional APPLY_NOW.
+// - Screening: ATS / knockout RISK on non-barrier requirements only. A proven
+//   barrier is Eligibility's alone (INELIGIBLE -> DO_NOT_APPLY); screening never
+//   rejects. UNKNOWN says why (form unavailable / condition unverified) and an
+//   unresolved or at-risk likely knockout blocks APPLY_NOW.
+// - Experience years are re-derived here from the verified evidence periods
+//   (evidencePeriods.ts via computeMatchYears); a mismatch is rejected.
 // - Decision: derived from the above, with grounded reasons, strengths, action
 //   items, a gap analysis, and the linked evidence, all citing real ids only.
 
@@ -31,6 +39,7 @@ import type {
   MatchStatus,
   RequirementSpecificStrength,
 } from "./evidenceMatchingContract.ts";
+import type { VerifiedPeriod, YearMonth } from "./evidencePeriods.ts";
 
 export const EVALUATION_DECISION_CONTRACT_VERSION = "evaluation-decision.v1";
 
@@ -102,7 +111,11 @@ export type Compensation = {
   evidenceIds: string[];
   /** The posting's own words allowing it, when basis is POSTING_ALTERNATIVE. */
   acceptedAlternativeSnippet: string | null;
-  /** For years requirements: years credited after the policy discount, else null. */
+  /**
+   * For years requirements: years credited for COMPENSATION under the
+   * PROVISIONAL policy discount, else null. Informs readiness and the decision
+   * only; it never counts as fulfilling minYears.
+   */
   effectiveYears: number | null;
   text: string;
 };
@@ -114,7 +127,7 @@ export type CompetitivenessDimension = {
   /** Of the supported (MET / PARTIALLY_MET) requirements, the share backed by substantiated evidence, 0–1. */
   substantiatedRatio: number;
   transferabilityNotes: TransferabilityNote[];
-  /** Gaps that count as offset (they no longer block readiness or the decision). */
+  /** Gaps that count as offset: they no longer force IMPROVE_FIRST, but stay unmet. */
   compensations: Compensation[];
 };
 
@@ -132,8 +145,10 @@ export type ReadinessDimension = {
   criticalGapIds: string[];
   /** Uncompensated NON_BRIDGEABLE gaps (non-barrier). */
   nonBridgeableGapIds: string[];
-  /** Gaps offset by a compensation. */
+  /** Gaps offset by a compensation (still unmet). */
   compensatedGapIds: string[];
+  /** Compensated MANDATORY gaps: the explicit requirement is not met, so readiness is at most NEEDS_TARGETED_PREP. */
+  compensatedMandatoryGapIds: string[];
 };
 
 // ---------------------------------------------------------------------------
@@ -146,18 +161,39 @@ export const KNOCKOUT_OUTCOMES = ["PASS", "AT_RISK", "FAIL", "UNKNOWN"] as const
 export type KnockoutOutcome = (typeof KNOCKOUT_OUTCOMES)[number];
 
 export type KnockoutCheck = {
+  /** Never a DISQUALIFIER: barriers belong to Eligibility. */
   requirementId: string;
+  /** MET / NOT_APPLICABLE -> PASS; PARTIALLY_MET (compensated or not) -> AT_RISK; MISSING -> FAIL; UNKNOWN -> UNKNOWN. */
   outcome: KnockoutOutcome;
   /** True when the application form is known to screen on this requirement. */
   confirmedByForm: boolean;
 };
 
+/**
+ * Why screening is UNKNOWN (both can apply):
+ * FORM_UNAVAILABLE — the form's knockout questions were not supplied;
+ * CONDITION_UNVERIFIED — a likely knockout or eligibility condition is not stated in the profile.
+ */
+export const SCREENING_UNKNOWN_REASONS = ["FORM_UNAVAILABLE", "CONDITION_UNVERIFIED"] as const;
+export type ScreeningUnknownReason = (typeof SCREENING_UNKNOWN_REASONS)[number];
+
 export type ScreeningAssessment = {
-  /** UNKNOWN whenever the application form details are not supplied. */
+  /**
+   * Risk only, never a rejection. UNKNOWN without the form; with it:
+   * FAIL -> LIKELY_FILTERED, else unresolved -> UNKNOWN, else AT_RISK, else LIKELY_PASS.
+   */
   status: ScreeningStatus;
   applicationFormKnown: boolean;
-  /** Likely knockout requirements (barriers, and mandatory years / qualification conditions), or the form's own list. */
+  /** Empty unless status is UNKNOWN, or a condition is unverified. */
+  unknownReasons: ScreeningUnknownReason[];
+  /** Likely knockouts among non-barrier requirements (mandatory years / qualification conditions), or the form's own list. */
   knockoutChecks: KnockoutCheck[];
+  /** Knockout checks that are AT_RISK or FAIL: surfaced, and they block APPLY_NOW. */
+  riskRequirementIds: string[];
+  /** Knockout checks that are UNKNOWN, plus unverified eligibility conditions: they block APPLY_NOW. */
+  unresolvedRequirementIds: string[];
+  /** DISQUALIFIER requirements in screening scope (the form's, or all): assessed by Eligibility, never as a screening outcome. */
+  eligibilityConditionIds: string[];
   explanation: string;
 };
 
@@ -186,8 +222,12 @@ export type GapAnalysisEntry = {
   linkedEvidenceIds: string[];
   minYears: number | null;
   experienceType: ExperienceType | null;
+  /** Server-verified years (from the cited evidence's dated periods). */
   actualWorkYears: number | null;
   equivalentAppliedYears: number | null;
+  /** Years that explicitly fulfill minYears (no compensation credit). */
+  fulfilledYears: number | null;
+  /** Offset by compensation: still not met as written. */
   compensated: boolean;
 };
 
@@ -198,6 +238,8 @@ export type LinkedEvidence = {
   /** Verbatim profile excerpt. */
   sourceExcerpt: string;
   isSubstantiated: boolean;
+  /** The verified period behind this item's experience years, or null (counts as 0 years). */
+  period: VerifiedPeriod | null;
   /** Requirements whose match cites this evidence, in posting order. */
   requirementIds: string[];
 };
@@ -218,6 +260,7 @@ export const DECISION_REASON_CODES = [
   "WEAK_EVIDENCE",
   "GAP_COMPENSATED",
   "SCREENING_RISK",
+  "SCREENING_UNRESOLVED",
   "TARGETED_GAPS",
   "CORE_REQUIREMENTS_PROVEN",
 ] as const;
@@ -268,6 +311,10 @@ export type ExplainableDecision = {
 export type EvaluationDecisionResult = {
   contractVersion: typeof EVALUATION_DECISION_CONTRACT_VERSION;
   language: EvaluationLanguage;
+  /** Which policy produced this result, and that its numbers are not yet calibrated. */
+  policy: { version: string; calibrationStatus: PolicyCalibrationStatus };
+  /** The month "present" in evidence dates resolved to (from the evidence set). */
+  experienceAsOf: YearMonth;
   eligibility: EligibilityDimension;
   fit: FitDimension;
   competitiveness: CompetitivenessDimension;
@@ -279,31 +326,60 @@ export type EvaluationDecisionResult = {
 };
 
 // ---------------------------------------------------------------------------
-// Policy: initial engineering defaults, to be tuned jointly (Karim + Nesma).
+// Policy. PROVISIONAL: every number below is an experimental engineering
+// default pending calibration on labelled outcomes (Karim + Nesma). They shape
+// scores, bands and compensation only; none of them can make a requirement MET
+// or bypass an explicit condition — those rules are fixed in the contracts.
 // Every number the engine uses lives here; changing one needs a test update.
 // ---------------------------------------------------------------------------
+export const POLICY_CALIBRATION_STATUSES = ["PROVISIONAL", "CALIBRATED"] as const;
+export type PolicyCalibrationStatus = (typeof POLICY_CALIBRATION_STATUSES)[number];
+
 export const EVALUATION_POLICY = {
-  /** Fulfillment credit per match status (non-years requirements). UNKNOWN is never credited. */
+  version: "evaluation-policy.v1-draft",
+  /** PROVISIONAL until calibrated; surfaced on every result. */
+  calibrationStatus: "PROVISIONAL" as PolicyCalibrationStatus,
+  /** The experimental values (all of the numeric keys below). */
+  provisionalKeys: [
+    "statusFulfillment",
+    "partialYearsFulfillmentCap",
+    "compensationYearsCredit",
+    "compensationMinYearsShare",
+    "compensatingStrengths",
+    "fitBandMin",
+    "requirementStrengthFactor",
+    "tierStrength",
+    "compensatedTierStrength",
+    "competitivenessBandMin",
+    "substantiatedRatioForCompetitive",
+    "severityLoad",
+    "significantGapLoad",
+    "significantCriticalGapCount",
+  ],
+  /** PROVISIONAL. Fulfillment credit per match status (non-years requirements). UNKNOWN is never credited. */
   statusFulfillment: { MET: 1, PARTIALLY_MET: 0.5, MISSING: 0, UNKNOWN: 0 },
-  /** A PARTIALLY_MET years requirement earns its effective-years ratio, capped here. */
+  /** PROVISIONAL. A PARTIALLY_MET years requirement earns its explicitly fulfilled years / minYears, capped here. */
   partialYearsFulfillmentCap: 0.9,
-  /** Share of equivalentAppliedYears credited toward minYears, by experienceType. */
-  equivalentYearsCredit: { PROFESSIONAL: 0.5, UNSPECIFIED: 0.75, RELEVANT: 1 } satisfies Record<ExperienceType, number>,
-  /** Credit for applied years when the match relies on an alternative the posting states. */
-  postingAlternativeYearsCredit: 1,
-  /** A years gap is compensated when effective years reach this share of minYears. */
+  /**
+   * PROVISIONAL (0.5 / 0.75 / 1.0). Share of verified applied years credited for
+   * COMPENSATION ONLY, by experienceType. Explicit fulfillment never uses it.
+   * An alternative the posting states always credits applied years in full.
+   */
+  compensationYearsCredit: { PROFESSIONAL: 0.5, UNSPECIFIED: 0.75, RELEVANT: 1 } satisfies Record<ExperienceType, number>,
+  /** PROVISIONAL (75%). A years gap is compensated when compensation years reach this share of minYears. */
   compensationMinYearsShare: 0.75,
-  /** Requirement-specific strengths that can carry a compensation, by Cycle 2 gapResolution. */
+  /** PROVISIONAL. Requirement-specific strengths that can carry a compensation, by Cycle 2 gapResolution. */
   compensatingStrengths: {
     COMPENSABLE: ["STRONG", "MODERATE"],
     TRANSFERABLE: ["STRONG"],
   } satisfies Record<"COMPENSABLE" | "TRANSFERABLE", RequirementSpecificStrength[]>,
 
+  /** PROVISIONAL. */
   fitBandMin: { HIGH: 75, MODERATE: 50 },
 
-  /** Requirement-relative strength factor (from Cycle 2). */
+  /** PROVISIONAL. Requirement-relative strength factor (from Cycle 2). */
   requirementStrengthFactor: { STRONG: 1, MODERATE: 0.75, WEAK: 0.4, NONE: 0 } satisfies Record<RequirementSpecificStrength, number>,
-  /** Tier strength when the tier is NOT the natural proof for the requirement. */
+  /** PROVISIONAL. Tier strength when the tier is NOT the natural proof for the requirement. */
   tierStrength: {
     DIRECT_WORK: 0.9,
     APPLIED_PROJECT: 0.8,
@@ -323,17 +399,18 @@ export const EVALUATION_POLICY = {
     self_declaration: ["DIRECT_WORK", "APPLIED_PROJECT", "FORMAL_TRAINING", "HANDS_ON_PRACTICE"],
     other: ["DIRECT_WORK", "APPLIED_PROJECT", "FORMAL_TRAINING", "HANDS_ON_PRACTICE"],
   } satisfies Record<ExpectedEvidenceType, EvidenceTier[]>,
-  /** A compensated gap's evidence counts at this strength, whatever its tier. */
+  /** PROVISIONAL. A compensated gap's evidence counts at this strength, whatever its tier. */
   compensatedTierStrength: 1,
+  /** PROVISIONAL. */
   competitivenessBandMin: { STRONG: 70, COMPETITIVE: 50, DEVELOPING: 30 },
-  /** Below this substantiatedRatio, competitiveness is capped at DEVELOPING. */
+  /** PROVISIONAL. Below this substantiatedRatio, competitiveness is capped at DEVELOPING. */
   substantiatedRatioForCompetitive: 0.5,
 
-  /** Load each uncompensated gap adds, by severity, before weighting. */
+  /** PROVISIONAL. Load each uncompensated gap adds, by severity, before weighting. */
   severityLoad: { NONE: 0, MINOR: 0.15, MODERATE: 0.5, CRITICAL: 1 } satisfies Record<GapSeverity, number>,
-  /** gapLoad at or above which readiness is SIGNIFICANT_GAPS. */
+  /** PROVISIONAL. gapLoad at or above which readiness is SIGNIFICANT_GAPS. */
   significantGapLoad: 0.35,
-  /** This many uncompensated CRITICAL gaps (or more) make readiness SIGNIFICANT_GAPS. */
+  /** PROVISIONAL. This many uncompensated CRITICAL gaps (or more) make readiness SIGNIFICANT_GAPS. */
   significantCriticalGapCount: 2,
 } as const;
 

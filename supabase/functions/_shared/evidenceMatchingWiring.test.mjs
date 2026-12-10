@@ -51,7 +51,14 @@ function fakeRepository(scenario, overrides = {}) {
 
 // Snake_case provider payloads, exactly as the OpenAI strict schemas return them.
 const SOURCE_FIELD = { professionalSummary: "professional_summary", skills: "skills", experienceSummary: "experience_summary", educationSummary: "education_summary" };
-const providerEvidence = (items) => ({ evidence: items.map(({ sourceField, tier, sourceExcerpt }) => ({ source_field: SOURCE_FIELD[sourceField], tier, source_excerpt: sourceExcerpt })) });
+const providerEvidence = (items) => ({
+  evidence: items.map(({ sourceField, tier, sourceExcerpt, dateText = null }) => ({
+    source_field: SOURCE_FIELD[sourceField],
+    tier,
+    source_excerpt: sourceExcerpt,
+    dates: dateText && { start_text: dateText.start, end_text: dateText.end },
+  })),
+});
 const providerMatches = (items) => ({
   matches: items.map((item) => ({
     requirement_id: item.requirementId,
@@ -60,8 +67,6 @@ const providerMatches = (items) => ({
     requirement_specific_strength: item.requirementSpecificStrength,
     gap_severity: item.gapSeverity,
     gap_resolution: item.gapResolution,
-    actual_work_years: item.actualWorkYears,
-    equivalent_applied_years: item.equivalentAppliedYears,
     accepted_alternative_snippet: item.acceptedAlternativeSnippet,
     rationale: item.rationale,
     gap_note: item.gapNote,
@@ -88,8 +93,10 @@ function fakeOpenAI(scenario, { extraction, matching } = {}) {
   return { sent, provider: m.createOpenAIEvidenceMatchingProvider("test-key", fetcher) };
 }
 
-const run = (scenario, { repo = fakeRepository(scenario), openai = fakeOpenAI(scenario), body = requestBody(scenario), userId = "user-1" } = {}) =>
-  m.runEvidenceMatchingForUser(userId, body, { repository: repo.repository, provider: openai.provider }).then((outcome) => ({ outcome, repo, openai }));
+// Fixed clock: asOf ("present" in evidence dates) is derived once per request from now().
+const NOW = () => Date.UTC(2026, 11, 15);
+const run = (scenario, { repo = fakeRepository(scenario), openai = fakeOpenAI(scenario), body = requestBody(scenario), userId = "user-1", now = NOW } = {}) =>
+  m.runEvidenceMatchingForUser(userId, body, { repository: repo.repository, provider: openai.provider, now }).then((outcome) => ({ outcome, repo, openai }));
 
 // ---------------------------------------------------------------------------
 // Successful two-step matching through the OpenAI adapter (Arabic + English).
@@ -118,6 +125,17 @@ for (const scenario of [EN, AR]) {
   assert.equal(typeof matchingInput.evidence[0].is_substantiated, "boolean");
   assert.ok(!matching.input.includes(scenario.job.providerRequirements[0].sourceSnippet), "posting snippets are not resent");
   assert.match(matching.instructions, new RegExp(`in ${scenario.job.language === "ar" ? "Arabic" : "English"}`));
+  // Dates go in quoted; verified months come back from the server; years are never asked of the model.
+  assert.equal(outcome.result.evidence.asOf, "2026-12");
+  const dated = outcome.result.evidence.evidence[0];
+  assert.ok(dated.period && dated.period.months > 0, "the quoted dates became a verified period");
+  assert.deepEqual([matchingInput.evidence[0].verified_months, matchingInput.evidence[0].verified_period], [dated.period.months, { start: dated.period.start, end: dated.period.end }]);
+  assert.ok(matchingInput.evidence.filter((item) => item.verified_months === null).length > 0, "undated evidence carries no months");
+  assert.match(matching.instructions, /computed by the server, never by you/);
+  assert.match(matching.instructions, /Compensation is never fulfillment/);
+  assert.match(extraction.instructions, /Never compute, convert, normalize, or estimate a date or a duration/);
+  const req2 = outcome.result.matches.matches.find((match) => match.requirementId === "req_2");
+  assert.deepEqual([req2.actualWorkYears, req2.equivalentAppliedYears], scenario === EN ? [2, 0] : [1.5833, 0.25]);
 
   // The verified user id drives the profile load and the quota.
   assert.deepEqual(repo.calls.loadProfile, ["verified-user"]);
@@ -137,7 +155,12 @@ for (const scenario of [EN, AR]) {
     assert.deepEqual([...item.required].sort(), Object.keys(item.properties).sort(), "strict mode: every property required");
     assert.equal(item.additionalProperties, false);
     assert.ok(!("id" in item.properties) && !("is_substantiated" in item.properties) && !("score" in item.properties), "server-owned fields are not in the schema");
+    assert.ok(!("period" in item.properties) && !("actual_work_years" in item.properties) && !("equivalent_applied_years" in item.properties), "periods and years are server-owned");
   }
+  const dates = m.OPENAI_EVIDENCE_SCHEMA.properties.evidence.items.properties.dates.anyOf;
+  assert.deepEqual(dates[0].required, ["start_text", "end_text"]);
+  assert.equal(dates[0].additionalProperties, false);
+  assert.deepEqual(dates[1], { type: "null" });
   assert.deepEqual(m.OPENAI_EVIDENCE_SCHEMA.properties.evidence.items.properties.tier.enum, [...m.EVIDENCE_TIERS]);
   assert.deepEqual(m.OPENAI_MATCH_SCHEMA.properties.matches.items.properties.status.enum, [...m.MATCH_STATUSES]);
   const matchProps = m.OPENAI_MATCH_SCHEMA.properties.matches.items.properties;
@@ -234,6 +257,8 @@ for (const [label, scenario, steps, reason, code] of [
   ["hallucinated evidence id", EN, { matching: async () => openAIReply(providerMatches(ENGLISH_ME_CANDIDATE.providerMatches.map((x) => x.requirementId === "req_3" ? { ...x, matchedEvidenceIds: ["ev_77"] } : x))) }, "invalid_evidence_reference", "unknown_evidence_id"],
   ["MET on a claim", AR, { matching: async () => openAIReply(providerMatches(ARABIC_ACCOUNTANT_CANDIDATE.providerMatches.map((x) => x.requirementId === "req_3" ? { ...x, status: "MET", matchedEvidenceIds: ["ev_5"], gapNote: null } : x))) }, "unsupported_match_claim", "met_without_substantiated_evidence"],
   ["network error", EN, { extraction: async () => { throw new TypeError("fetch failed"); } }, "provider_failure"],
+  ["date not in the excerpt", EN, { extraction: async () => openAIReply({ evidence: [{ source_field: "experience_summary", tier: "DIRECT_WORK", source_excerpt: "Worked as M&E Assistant at a local NGO", dates: { start_text: "March 2019", end_text: "present" } }] }) }, "malformed_evidence_response", "date_text_not_in_excerpt"],
+  ["model computes years anyway", EN, { matching: async () => openAIReply({ matches: providerMatches(ENGLISH_ME_CANDIDATE.providerMatches).matches.map((x) => ({ ...x, actual_work_years: 5 })) }) }, "malformed_match_response", "unknown_key"],
 ]) {
   const started = Date.now();
   const repo = fakeRepository(scenario);
@@ -244,7 +269,7 @@ for (const [label, scenario, steps, reason, code] of [
   if (code) assert.ok(outcome.validationErrorCodes.includes(code), `${label}: ${outcome.validationErrorCodes}`);
   assert.ok(Date.now() - started < 2_000, `${label}: bounded`);
   if (reason.endsWith("_timeout")) assert.equal(openai.sent.at(-1).init.signal.aborted, true, `${label}: request aborted`);
-  if (label.startsWith("extraction") || label === "invented experience" || label === "target_roles as a source" || label === "skill promoted to work") {
+  if (label.startsWith("extraction") || ["invented experience", "target_roles as a source", "skill promoted to work", "date not in the excerpt"].includes(label)) {
     assert.equal(openai.sent.length, 1, `${label}: matching never runs on failed extraction`);
   }
   const record = repo.calls.complete[0].record;
@@ -268,7 +293,7 @@ function handlerWith(overrides = {}) {
     async hasAccess(userId) { calls.access.push(userId); return true; },
     async match(userId, body) {
       calls.match.push({ userId, body });
-      return m.runEvidenceMatchingForUser(userId, body, { repository: fakeRepository(EN).repository, provider: fakeOpenAI(EN).provider });
+      return m.runEvidenceMatchingForUser(userId, body, { repository: fakeRepository(EN).repository, provider: fakeOpenAI(EN).provider, now: NOW });
     },
     ...overrides,
   });
@@ -321,7 +346,7 @@ const json = async (response) => ({ status: response.status, body: await respons
   // Incomplete profile end to end through the handler.
   const { handler } = handlerWith({
     async match(userId, body) {
-      return m.runEvidenceMatchingForUser(userId, body, { repository: fakeRepository(EN, { async loadProfile() { return null; } }).repository, provider: fakeOpenAI(EN).provider });
+      return m.runEvidenceMatchingForUser(userId, body, { repository: fakeRepository(EN, { async loadProfile() { return null; } }).repository, provider: fakeOpenAI(EN).provider, now: NOW });
     },
   });
   const result = await json(await handler(post(requestBody(EN))));
