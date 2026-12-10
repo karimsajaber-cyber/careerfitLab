@@ -74,7 +74,7 @@ for (const scenario of SCENARIOS) {
   matches.matches.forEach((match) => seenStatuses.add(match.status));
 
   // UNKNOWN is never treated as MET: the residency condition stays unresolved.
-  const disqualifierId = parseResult(scenario.job).requirements.find((r) => r.isDisqualifier).id;
+  const disqualifierId = parseResult(scenario.job).requirements.find((r) => r.priority === "DISQUALIFIER").id;
   assert.equal(matches.matches.find((match) => match.requirementId === disqualifierId).status, "UNKNOWN");
   assert.deepEqual(summary.unresolvedDisqualifierIds, [disqualifierId]);
   assert.ok(!summary.metRequirementIds.includes(disqualifierId));
@@ -90,6 +90,7 @@ for (const scenario of SCENARIOS) {
   // Matching sees validated evidence (with server ids) and requirement metadata, not raw postings.
   assert.equal(calls.match[0].evidence[0].id, "ev_1");
   assert.ok(!("sourceSnippet" in calls.match[0].requirements[0]));
+  assert.deepEqual(Object.keys(calls.match[0].requirements[0]).sort(), ["acceptedAlternatives", "category", "expectedEvidence", "experience", "id", "priority", "qualification", "text", "weight"]);
   assert.deepEqual(outcome.usage.extraction, { inputTokens: 500, outputTokens: 300, totalTokens: 800 });
 }
 assert.deepEqual([...seenStatuses].sort(), [...m.MATCH_STATUSES].sort(), "fixtures cover all five statuses");
@@ -201,9 +202,72 @@ for (const [label, scenario, requirementId, change, reason, code] of [
 }
 {
   // A claimed skill may support PARTIALLY_MET (with a gap note), never MET.
-  const { outcome } = await run(EN, withMatch(EN, "req_5", { status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_8"], gapNote: "Show where you used Power BI." }));
-  assert.equal(outcome.ok, true);
+  const { outcome } = await run(EN, withMatch(EN, "req_5", { status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_8"], requirementSpecificStrength: "WEAK", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", gapNote: "Show where you used Power BI." }));
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
   assert.ok(!outcome.result.summary.metRequirementIds.includes("req_5"));
+}
+
+// ---------------------------------------------------------------------------
+// v1 grading: requirement-specific strength, gap severity / resolution,
+// work vs applied years, accepted alternatives. Each case breaks one rule.
+// ---------------------------------------------------------------------------
+{
+  // Fixture grading round-trips, and the summary surfaces critical gaps.
+  const { outcome } = await run(EN);
+  const req2 = outcome.result.matches.matches.find((match) => match.requirementId === "req_2");
+  assert.deepEqual(
+    [req2.requirementSpecificStrength, req2.gapSeverity, req2.gapResolution, req2.actualWorkYears, req2.equivalentAppliedYears, req2.acceptedAlternativeSnippet],
+    ["MODERATE", "MODERATE", "BRIDGEABLE", 2, 0.5, null],
+  );
+  assert.deepEqual(outcome.result.summary.criticalGapRequirementIds, ["req_7"]);
+  assert.equal(outcome.result.matches.contractVersion, "requirement-match.v1");
+}
+const gap = (change) => ({ status: "PARTIALLY_MET", gapNote: "Show more.", ...change });
+for (const [label, scenario, requirementId, change, reason, code] of [
+  ["strength on a MISSING match", AR, "req_4", { requirementSpecificStrength: "WEAK" }, "malformed_match_response", "strength_status_mismatch"],
+  ["MET with no strength", EN, "req_1", { requirementSpecificStrength: "NONE" }, "malformed_match_response", "strength_status_mismatch"],
+  ["STRONG on a claimed skill", EN, "req_5", gap({ matchedEvidenceIds: ["ev_8"], requirementSpecificStrength: "STRONG", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE" }), "unsupported_match_claim", "strength_exceeds_evidence"],
+  ["CRITICAL on a nice-to-have", EN, "req_5", gap({ matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "MODERATE", gapSeverity: "CRITICAL", gapResolution: "BRIDGEABLE" }), "malformed_match_response", "severity_exceeds_priority"],
+  ["MODERATE on a nice-to-have", EN, "req_5", gap({ matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "MODERATE", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE" }), "malformed_match_response", "severity_exceeds_priority"],
+  ["CRITICAL on a preferred", AR, "req_4", { gapSeverity: "CRITICAL" }, "malformed_match_response", "severity_exceeds_priority"],
+  ["severity on a MET match", EN, "req_1", { gapSeverity: "MINOR" }, "malformed_match_response", "severity_status_mismatch"],
+  ["no severity on a gap", EN, "req_4", { gapSeverity: "NONE" }, "malformed_match_response", "severity_status_mismatch"],
+  ["resolution without severity", EN, "req_1", { gapResolution: "BRIDGEABLE" }, "malformed_match_response", "resolution_severity_mismatch"],
+  ["COMPENSABLE on a claim", AR, "req_3", { matchedEvidenceIds: ["ev_5"], requirementSpecificStrength: "WEAK", gapResolution: "COMPENSABLE" }, "unsupported_match_claim", "resolution_without_evidence"],
+  ["UNKNOWN not bridgeable", EN, "req_7", { gapResolution: "NON_BRIDGEABLE" }, "malformed_match_response", "unknown_gap_must_be_bridgeable"],
+  ["missing barrier not critical", EN, "req_7", { status: "MISSING", gapSeverity: "MODERATE", gapResolution: "NON_BRIDGEABLE" }, "malformed_match_response", "disqualifier_gap_mismatch"],
+  ["missing barrier called bridgeable", AR, "req_6", { status: "MISSING", gapResolution: "BRIDGEABLE" }, "malformed_match_response", "disqualifier_gap_mismatch"],
+  ["barrier compensated", EN, "req_7", gap({ matchedEvidenceIds: ["ev_1"], requirementSpecificStrength: "MODERATE", gapSeverity: "CRITICAL", gapResolution: "COMPENSABLE" }), "malformed_match_response", "disqualifier_not_compensable"],
+  ["years missing on a years requirement", EN, "req_2", { actualWorkYears: null }, "malformed_match_response", "experience_years_required"],
+  ["years on a requirement without minYears", EN, "req_3", { actualWorkYears: 2, equivalentAppliedYears: 0 }, "malformed_match_response", "experience_years_not_allowed"],
+  ["years on an UNKNOWN match", EN, "req_7", { actualWorkYears: 0, equivalentAppliedYears: 0 }, "malformed_match_response", "experience_years_not_allowed"],
+  ["work years from volunteering", EN, "req_2", { matchedEvidenceIds: ["ev_5"], equivalentAppliedYears: 0.5 }, "unsupported_match_claim", "years_without_work_evidence"],
+  ["applied years from paid work", EN, "req_2", { matchedEvidenceIds: ["ev_1"] }, "unsupported_match_claim", "years_without_applied_evidence"],
+  ["MET below minimum years", EN, "req_2", { status: "MET", requirementSpecificStrength: "STRONG", gapSeverity: "NONE", gapResolution: "NONE", gapNote: null }, "unsupported_match_claim", "met_below_min_years"],
+  ["Arabic MET below minimum years", AR, "req_2", { status: "MET", gapSeverity: "NONE", gapResolution: "NONE", gapNote: null }, "unsupported_match_claim", "met_below_min_years"],
+  ["degree MET by work alone", EN, "req_1", { matchedEvidenceIds: ["ev_1"] }, "unsupported_match_claim", "met_without_credential_evidence"],
+  ["invented accepted alternative", EN, "req_2", { acceptedAlternativeSnippet: "or equivalent project experience" }, "invalid_evidence_reference", "unknown_alternative"],
+  ["alternative claimed on MISSING", AR, "req_4", { acceptedAlternativeSnippet: "أو العمل على الحصول عليها" }, "unsupported_match_claim", "alternative_without_evidence"],
+  ["negative years", EN, "req_2", { actualWorkYears: -1 }, "malformed_match_response", "out_of_range"],
+  ["invalid severity", EN, "req_2", { gapSeverity: "SEVERE" }, "malformed_match_response", "invalid_enum"],
+]) {
+  const { outcome } = await run(scenario, withMatch(scenario, requirementId, change));
+  assert.equal(outcome.ok, false, label);
+  assert.equal(outcome.reason, reason, `${label}: ${outcome.validationErrorCodes}`);
+  assert.ok(outcome.validationErrorCodes.includes(code), `${label}: ${outcome.validationErrorCodes}`);
+}
+{
+  // A v0 match (no grading fields) is rejected, not silently upgraded.
+  const v0 = EN.candidate.providerMatches.map(({ requirementId, status, matchedEvidenceIds, rationale, gapNote }) => ({ requirementId, status, matchedEvidenceIds, rationale, gapNote }));
+  const { outcome } = await run(EN, { matches: { matches: v0 } });
+  assert.equal(outcome.reason, "malformed_match_response");
+  assert.ok(outcome.validationErrorCodes.includes("missing_field"));
+}
+{
+  // Severity caps follow priority: MINOR on a nice-to-have and MODERATE on a preferred are fine.
+  const { outcome } = await run(AR, withMatch(AR, "req_4", { gapSeverity: "MODERATE" }));
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
+  assert.deepEqual(m.MAX_GAP_SEVERITY_BY_PRIORITY, { DISQUALIFIER: "CRITICAL", MANDATORY: "CRITICAL", PREFERRED: "MODERATE", NICE_TO_HAVE: "MINOR" });
 }
 {
   // Coverage: dropping or duplicating a requirement is rejected.
@@ -219,9 +283,19 @@ for (const [label, scenario, requirementId, change, reason, code] of [
 }
 {
   // UNKNOWN is never MET, even if every other requirement is MET.
-  const allMet = EN.candidate.providerMatches.map((match) => match.requirementId === "req_7" ? clone(match) : { ...clone(match), status: "MET", matchedEvidenceIds: ["ev_1"], gapNote: null });
+  const allMet = EN.candidate.providerMatches.map((match) => match.requirementId === "req_7" ? clone(match) : {
+    ...clone(match),
+    status: "MET",
+    matchedEvidenceIds: [match.requirementId === "req_1" ? "ev_6" : "ev_1"],
+    requirementSpecificStrength: "STRONG",
+    gapSeverity: "NONE",
+    gapResolution: "NONE",
+    actualWorkYears: match.requirementId === "req_2" ? 3 : null,
+    equivalentAppliedYears: match.requirementId === "req_2" ? 0 : null,
+    gapNote: null,
+  });
   const { outcome } = await run(EN, { matches: { matches: allMet } });
-  assert.equal(outcome.ok, true);
+  assert.equal(outcome.ok, true, JSON.stringify(outcome));
   assert.equal(outcome.result.summary.counts.MET, 6);
   assert.equal(outcome.result.summary.counts.UNKNOWN, 1);
   assert.deepEqual(outcome.result.summary.unresolvedDisqualifierIds, ["req_7"]);

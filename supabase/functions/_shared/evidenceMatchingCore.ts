@@ -94,9 +94,15 @@ export type EvidenceExtractionRequest = {
   providerModel: string;
 };
 
+/** Requirement metadata for matching. The requirement's own sourceSnippet is not resent; alternative snippets are, so a match can quote one. */
+export type MatchRequirementView = Pick<
+  JobRequirement,
+  "id" | "category" | "text" | "priority" | "weight" | "expectedEvidence" | "experience" | "qualification" | "acceptedAlternatives"
+>;
+
 export type EvidenceMatchRequest = {
   language: EvidenceMatchingLanguage;
-  requirements: Array<Pick<JobRequirement, "id" | "category" | "text" | "importance" | "isDisqualifier" | "expectedEvidence">>;
+  requirements: MatchRequirementView[];
   evidence: CandidateEvidenceItem[];
   providerId: string;
   providerModel: string;
@@ -109,7 +115,7 @@ export type EvidenceMatchingProvider = {
   preflight?(configuration: EvidenceMatchingConfiguration): EvidenceMatchingFailureReason | null;
   /** Must return { evidence: [{ sourceField, tier, sourceExcerpt }] }. */
   extractEvidence(request: EvidenceExtractionRequest, signal: AbortSignal): Promise<EvidenceMatchingProviderResponse>;
-  /** Must return { matches: [{ requirementId, status, matchedEvidenceIds, rationale, gapNote }] }. */
+  /** Must return { matches: [RequirementMatchItem fields] }, one per requirement. */
   matchRequirements(request: EvidenceMatchRequest, signal: AbortSignal): Promise<EvidenceMatchingProviderResponse>;
 };
 
@@ -124,6 +130,8 @@ export type MatchSummary = {
   metRequirementIds: string[];
   /** Eligibility barriers not proven MET, including UNKNOWN ones. */
   unresolvedDisqualifierIds: string[];
+  /** Matches whose gapSeverity is CRITICAL. */
+  criticalGapRequirementIds: string[];
 };
 
 export type EvidenceMatchingResult = {
@@ -254,13 +262,25 @@ export function normalizeProviderMatches(
   const validation = validateRequirementMatchSet({ contractVersion: REQUIREMENT_MATCH_CONTRACT_VERSION, matches: raw.matches }, requirements, evidence);
   if (validation.ok) return validation.value;
   const codes = uniqueCodes(validation.errors);
-  const reason = codes.includes("unknown_evidence_id")
+  const reason = codes.includes("unknown_evidence_id") || codes.includes("unknown_alternative")
     ? "invalid_evidence_reference"
-    : codes.includes("met_without_substantiated_evidence")
+    : codes.some((code) => OVERCLAIM_CODES.has(code))
     ? "unsupported_match_claim"
     : "malformed_match_response";
   throw new EvidenceMatchingFailure(reason, codes);
 }
+
+/** The provider asserted more than the cited evidence proves. */
+const OVERCLAIM_CODES: ReadonlySet<string> = new Set([
+  "met_without_substantiated_evidence",
+  "strength_exceeds_evidence",
+  "resolution_without_evidence",
+  "years_without_work_evidence",
+  "years_without_applied_evidence",
+  "met_below_min_years",
+  "met_without_credential_evidence",
+  "alternative_without_evidence",
+]);
 
 export function summarizeMatches(matches: readonly RequirementMatchItem[], requirements: readonly JobRequirement[]): MatchSummary {
   const counts: Record<MatchStatus, number> = { MET: 0, PARTIALLY_MET: 0, MISSING: 0, UNKNOWN: 0, NOT_APPLICABLE: 0 };
@@ -273,8 +293,9 @@ export function summarizeMatches(matches: readonly RequirementMatchItem[], requi
     counts,
     metRequirementIds: matches.filter((match) => match.status === "MET").map((match) => match.requirementId),
     unresolvedDisqualifierIds: requirements
-      .filter((requirement) => requirement.isDisqualifier && statusById.get(requirement.id) !== "MET")
+      .filter((requirement) => requirement.priority === "DISQUALIFIER" && statusById.get(requirement.id) !== "MET")
       .map((requirement) => requirement.id),
+    criticalGapRequirementIds: matches.filter((match) => match.gapSeverity === "CRITICAL").map((match) => match.requirementId),
   };
 }
 
@@ -349,9 +370,11 @@ export async function orchestrateEvidenceMatching(
         provider.matchRequirements(
           {
             language,
-            requirements: requirements.map(({ id, category, text, importance, isDisqualifier, expectedEvidence }) => ({
-              id, category, text, importance, isDisqualifier, expectedEvidence,
-            })),
+            requirements: requirements.map(
+              ({ id, category, text, priority, weight, expectedEvidence, experience, qualification, acceptedAlternatives }) => ({
+                id, category, text, priority, weight, expectedEvidence, experience, qualification, acceptedAlternatives,
+              }),
+            ),
             evidence: evidence.evidence,
             providerId: configuration.providerId,
             providerModel: configuration.providerModel,

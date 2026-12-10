@@ -3,6 +3,17 @@
 // (snake_case), exactly as save-career-profile persists them. Fictional people.
 // Together the two scenarios cover all six evidence tiers and all five statuses.
 
+/** Fills the v1 grading fields a met / not-applicable match leaves empty. Explicit values win. */
+export const graded = (match) => ({
+  requirementSpecificStrength: "NONE",
+  gapSeverity: "NONE",
+  gapResolution: "NONE",
+  actualWorkYears: null,
+  equivalentAppliedYears: null,
+  acceptedAlternativeSnippet: null,
+  ...match,
+});
+
 export const ENGLISH_ME_CANDIDATE = {
   storedProfile: {
     full_name: "Test Candidate", // must never reach the provider
@@ -29,13 +40,13 @@ export const ENGLISH_ME_CANDIDATE = {
   // Against ENGLISH_ME_OFFICER: req_1 education, req_2 3y M&E, req_3 Kobo/ODK,
   // req_4 English+Arabic, req_5 Power BI (nice), req_6 donor reports duty, req_7 Gaza residency (disqualifier).
   providerMatches: [
-    { requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_6"], rationale: "BA in Sociology is a social sciences degree.", gapNote: null },
-    { requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1"], rationale: "Two years of M&E work against three required.", gapNote: "About one more year of M&E experience, or present the volunteer survey as additional M&E practice." },
-    { requirementId: "req_3", status: "MET", matchedEvidenceIds: ["ev_2"], rationale: "Built KoboToolbox survey forms at work.", gapNote: null },
-    { requirementId: "req_4", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_3"], rationale: "Donor reports in English show written English; Arabic and spoken English are not stated.", gapNote: "State your Arabic and spoken English level in your profile." },
-    { requirementId: "req_5", status: "MET", matchedEvidenceIds: ["ev_4", "ev_7", "ev_8"], rationale: "Built a Power BI dashboard and holds a Power BI course certificate.", gapNote: null },
-    { requirementId: "req_6", status: "NOT_APPLICABLE", matchedEvidenceIds: [], rationale: "A duty of the role, not a precondition for applying.", gapNote: null },
-    { requirementId: "req_7", status: "UNKNOWN", matchedEvidenceIds: [], rationale: "The profile does not state where you currently live.", gapNote: "Confirm whether you currently reside in the Gaza Strip; this is an explicit condition." },
+    graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_6"], requirementSpecificStrength: "STRONG", rationale: "BA in Sociology is a social sciences degree.", gapNote: null }),
+    graded({ requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1", "ev_5"], requirementSpecificStrength: "MODERATE", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE", actualWorkYears: 2, equivalentAppliedYears: 0.5, rationale: "Two years of M&E work against three required.", gapNote: "About one more year of M&E experience, or present the volunteer survey as additional M&E practice." }),
+    graded({ requirementId: "req_3", status: "MET", matchedEvidenceIds: ["ev_2"], requirementSpecificStrength: "STRONG", rationale: "Built KoboToolbox survey forms at work.", gapNote: null }),
+    graded({ requirementId: "req_4", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_3"], requirementSpecificStrength: "MODERATE", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", rationale: "Donor reports in English show written English; Arabic and spoken English are not stated.", gapNote: "State your Arabic and spoken English level in your profile." }),
+    graded({ requirementId: "req_5", status: "MET", matchedEvidenceIds: ["ev_4", "ev_7", "ev_8"], requirementSpecificStrength: "STRONG", rationale: "Built a Power BI dashboard and holds a Power BI course certificate.", gapNote: null }),
+    graded({ requirementId: "req_6", status: "NOT_APPLICABLE", matchedEvidenceIds: [], rationale: "A duty of the role, not a precondition for applying.", gapNote: null }),
+    graded({ requirementId: "req_7", status: "UNKNOWN", matchedEvidenceIds: [], gapSeverity: "CRITICAL", gapResolution: "BRIDGEABLE", rationale: "The profile does not state where you currently live.", gapNote: "Confirm whether you currently reside in the Gaza Strip; this is an explicit condition." }),
   ],
 };
 
@@ -57,13 +68,13 @@ export const ARABIC_ACCOUNTANT_CANDIDATE = {
     { sourceField: "professionalSummary", tier: "UNVERIFIED", sourceExcerpt: "محاسبة بخبرة عملية في إعداد القيود والتقارير المالية." }, // ev_7
   ],
   // Against ARABIC_ACCOUNTANT: req_1 degree, req_2 2y experience, req_3 Excel + system,
-  // req_4 CPA (nice), req_5 journal entries duty, req_6 residency + ID (disqualifier).
+  // req_4 CPA (preferred), req_5 journal entries duty, req_6 residency + ID (disqualifier).
   providerMatches: [
-    { requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_4"], rationale: "بكالوريوس محاسبة مطابق للمطلوب.", gapNote: null },
-    { requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1", "ev_3"], rationale: "سنة ونصف من العمل وثلاثة أشهر تدريب، والمطلوب سنتان.", gapNote: "ينقص نحو ستة أشهر خبرة؛ وضّحي مدة التدريب كخبرة عملية." },
-    { requirementId: "req_3", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2", "ev_5"], rationale: "استخدام QuickBooks مثبت بالعمل، أما Excel فمذكور كمهارة فقط.", gapNote: "أضيفي مثالاً عملياً على استخدام Excel في عملك." },
-    { requirementId: "req_4", status: "MISSING", matchedEvidenceIds: [], rationale: "لا يوجد ذكر لشهادة CPA أو التحضير لها.", gapNote: "إن بدأتِ التحضير لـ CPA فاذكري ذلك؛ وهي ميزة إضافية لا شرط." },
-    { requirementId: "req_5", status: "MET", matchedEvidenceIds: ["ev_2"], rationale: "أعدّت القيود اليومية والتسويات البنكية في عملها.", gapNote: null },
-    { requirementId: "req_6", status: "UNKNOWN", matchedEvidenceIds: [], rationale: "العمل في نابلس لا يثبت السكن فيها، ولا يوجد ذكر للهوية.", gapNote: "أكّدي مكان سكنك وحيازتك للهوية الفلسطينية؛ هذا شرط صريح." },
+    graded({ requirementId: "req_1", status: "MET", matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "STRONG", rationale: "بكالوريوس محاسبة مطابق للمطلوب.", gapNote: null }),
+    graded({ requirementId: "req_2", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_1", "ev_3"], requirementSpecificStrength: "MODERATE", gapSeverity: "MINOR", gapResolution: "COMPENSABLE", actualWorkYears: 1.5, equivalentAppliedYears: 0.25, rationale: "سنة ونصف من العمل وثلاثة أشهر تدريب، والمطلوب سنتان.", gapNote: "ينقص نحو ستة أشهر خبرة؛ وضّحي مدة التدريب كخبرة عملية." }),
+    graded({ requirementId: "req_3", status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_2", "ev_5"], requirementSpecificStrength: "MODERATE", gapSeverity: "MINOR", gapResolution: "TRANSFERABLE", rationale: "استخدام QuickBooks مثبت بالعمل، أما Excel فمذكور كمهارة فقط.", gapNote: "أضيفي مثالاً عملياً على استخدام Excel في عملك." }),
+    graded({ requirementId: "req_4", status: "MISSING", matchedEvidenceIds: [], gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", rationale: "لا يوجد ذكر لشهادة CPA أو التحضير لها.", gapNote: "إن بدأتِ التحضير لـ CPA فاذكري ذلك؛ وهي ميزة إضافية لا شرط." }),
+    graded({ requirementId: "req_5", status: "MET", matchedEvidenceIds: ["ev_2"], requirementSpecificStrength: "STRONG", rationale: "أعدّت القيود اليومية والتسويات البنكية في عملها.", gapNote: null }),
+    graded({ requirementId: "req_6", status: "UNKNOWN", matchedEvidenceIds: [], gapSeverity: "CRITICAL", gapResolution: "BRIDGEABLE", rationale: "العمل في نابلس لا يثبت السكن فيها، ولا يوجد ذكر للهوية.", gapNote: "أكّدي مكان سكنك وحيازتك للهوية الفلسطينية؛ هذا شرط صريح." }),
   ],
 };

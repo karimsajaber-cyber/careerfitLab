@@ -9,10 +9,14 @@ import {
   JobParseTechnicalFailure,
 } from "./jobRequirementCore.ts";
 import {
+  ALTERNATIVE_KINDS,
   EXPECTED_EVIDENCE_TYPES,
+  EXPERIENCE_TYPES,
   JOB_REQUIREMENT_LIMITS,
+  QUALIFICATION_LEVELS,
   REQUIREMENT_CATEGORIES,
-  REQUIREMENT_IMPORTANCE,
+  REQUIREMENT_PRIORITIES,
+  REQUIREMENT_WEIGHT_RANGE,
 } from "./jobRequirementContract.ts";
 
 export const OPENAI_JOB_PARSER_PROVIDER_ID = "openai_responses";
@@ -27,9 +31,12 @@ export function jobRequirementInstructions(language: "ar" | "en") {
     "Extract every requirement a candidate must or should meet: skills, experience, education, languages, tools, location, eligibility conditions (nationality, residency, work permit, licence, age), and key responsibilities. Include conditions stated in notes such as 'Special Notice' or 'ملاحظة'.",
     "source_snippet: copy the shortest contiguous excerpt of the posting that states the requirement, exactly as written, character for character. Never paraphrase, translate, correct, or join separate parts of the posting.",
     `text: a short, clear statement of the requirement, written in ${textLanguage}.`,
-    "importance: nice_to_have only when the posting marks it as preferred, a plus, an advantage, or desirable (Arabic: يفضل، ميزة، أفضلية، يعتبر ميزة); otherwise must_have.",
-    "is_disqualifier: true only when the posting explicitly excludes candidates who do not meet it (e.g. 'only residents of X will be considered', 'must hold Y nationality'). A disqualifier is always must_have.",
+    "priority: DISQUALIFIER only when the posting explicitly excludes candidates who do not meet it (e.g. 'only residents of X will be considered', 'must hold Y nationality'). PREFERRED when the posting says it is preferred (Arabic: يفضل، أفضلية). NICE_TO_HAVE when it is a plus, an advantage, or a bonus (Arabic: ميزة، ميزة إضافية، يعتبر ميزة). Otherwise MANDATORY.",
+    `weight: an integer for how much the requirement matters to this role, within its priority's band: ${REQUIREMENT_PRIORITIES.map((priority) => `${priority} ${REQUIREMENT_WEIGHT_RANGE[priority][0]}-${REQUIREMENT_WEIGHT_RANGE[priority][1]}`).join(", ")}.`,
     "expected_evidence: the kind of evidence that would prove the requirement. Use self_declaration for location, residency, availability, and work authorization.",
+    "experience: only for category experience when the posting states a number of years; otherwise null. min_years is that number. experience_type: PROFESSIONAL when the posting asks for professional, paid, or work experience; RELEVANT when it accepts any relevant experience; UNSPECIFIED when it only says experience. domain: the field the years must be in, or null.",
+    "qualification: only when expected_evidence is education_credential or certification; otherwise null. level, the fields or certificate names listed, and related_fields_accepted true when the posting accepts a related field.",
+    "accepted_alternatives: only alternatives the posting itself states for this requirement (e.g. 'or equivalent project experience', 'or working toward it'), each with a source_snippet copied exactly from the posting. Never infer an alternative. Empty when none is stated.",
     "confidence: your confidence in the extraction from 0 to 1.",
     `Do not score, rank, or assess any candidate. Do not infer requirements the posting does not state. Return at most ${JOB_REQUIREMENT_LIMITS.maxRequirements} requirements.`,
     "Return only JSON matching the supplied schema.",
@@ -46,14 +53,67 @@ export const OPENAI_JOB_REQUIREMENT_SCHEMA = {
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["category", "text", "importance", "source_snippet", "expected_evidence", "is_disqualifier", "confidence"],
+        required: [
+          "category",
+          "text",
+          "priority",
+          "weight",
+          "source_snippet",
+          "expected_evidence",
+          "experience",
+          "qualification",
+          "accepted_alternatives",
+          "confidence",
+        ],
         properties: {
           category: { type: "string", enum: [...REQUIREMENT_CATEGORIES] },
           text: { type: "string" },
-          importance: { type: "string", enum: [...REQUIREMENT_IMPORTANCE] },
+          priority: { type: "string", enum: [...REQUIREMENT_PRIORITIES] },
+          weight: { type: "integer" },
           source_snippet: { type: "string" },
           expected_evidence: { type: "string", enum: [...EXPECTED_EVIDENCE_TYPES] },
-          is_disqualifier: { type: "boolean" },
+          experience: {
+            anyOf: [
+              {
+                type: "object",
+                additionalProperties: false,
+                required: ["min_years", "experience_type", "domain"],
+                properties: {
+                  min_years: { type: "number" },
+                  experience_type: { type: "string", enum: [...EXPERIENCE_TYPES] },
+                  domain: { anyOf: [{ type: "string" }, { type: "null" }] },
+                },
+              },
+              { type: "null" },
+            ],
+          },
+          qualification: {
+            anyOf: [
+              {
+                type: "object",
+                additionalProperties: false,
+                required: ["level", "fields", "related_fields_accepted"],
+                properties: {
+                  level: { type: "string", enum: [...QUALIFICATION_LEVELS] },
+                  fields: { type: "array", items: { type: "string" } },
+                  related_fields_accepted: { type: "boolean" },
+                },
+              },
+              { type: "null" },
+            ],
+          },
+          accepted_alternatives: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["kind", "source_snippet"],
+              properties: {
+                kind: { type: "string", enum: [...ALTERNATIVE_KINDS] },
+                source_snippet: { type: "string" },
+              },
+            },
+          },
           confidence: { anyOf: [{ type: "number" }, { type: "null" }] },
         },
       },
@@ -101,17 +161,30 @@ function extractUsage(body: Record<string, unknown>) {
 const FIELD_MAP: Record<string, string> = {
   source_snippet: "sourceSnippet",
   expected_evidence: "expectedEvidence",
-  is_disqualifier: "isDisqualifier",
+  accepted_alternatives: "acceptedAlternatives",
+  min_years: "minYears",
+  experience_type: "experienceType",
+  related_fields_accepted: "relatedFieldsAccepted",
 };
+
+const renameKeys = (item: unknown): unknown =>
+  isObject(item) ? Object.fromEntries(Object.entries(item).map(([key, value]) => [FIELD_MAP[key] || key, value])) : item;
 
 /** snake_case provider fields -> contract camelCase. Unknown keys pass through so the contract rejects them. */
 export function mapOpenAIJobRequirementResult(parsed: unknown): unknown {
   if (!isObject(parsed) || !Array.isArray(parsed.requirements)) return parsed;
   return {
     ...parsed,
-    requirements: parsed.requirements.map((item) =>
-      isObject(item) ? Object.fromEntries(Object.entries(item).map(([key, value]) => [FIELD_MAP[key] || key, value])) : item
-    ),
+    requirements: parsed.requirements.map((item) => {
+      const renamed = renameKeys(item);
+      if (!isObject(renamed)) return renamed;
+      return {
+        ...renamed,
+        ...("experience" in renamed ? { experience: renameKeys(renamed.experience) } : {}),
+        ...("qualification" in renamed ? { qualification: renameKeys(renamed.qualification) } : {}),
+        ...(Array.isArray(renamed.acceptedAlternatives) ? { acceptedAlternatives: renamed.acceptedAlternatives.map(renameKeys) } : {}),
+      };
+    }),
   };
 }
 

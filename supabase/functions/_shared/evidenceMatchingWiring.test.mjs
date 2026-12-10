@@ -52,7 +52,21 @@ function fakeRepository(scenario, overrides = {}) {
 // Snake_case provider payloads, exactly as the OpenAI strict schemas return them.
 const SOURCE_FIELD = { professionalSummary: "professional_summary", skills: "skills", experienceSummary: "experience_summary", educationSummary: "education_summary" };
 const providerEvidence = (items) => ({ evidence: items.map(({ sourceField, tier, sourceExcerpt }) => ({ source_field: SOURCE_FIELD[sourceField], tier, source_excerpt: sourceExcerpt })) });
-const providerMatches = (items) => ({ matches: items.map(({ requirementId, status, matchedEvidenceIds, rationale, gapNote }) => ({ requirement_id: requirementId, status, matched_evidence_ids: matchedEvidenceIds, rationale, gap_note: gapNote })) });
+const providerMatches = (items) => ({
+  matches: items.map((item) => ({
+    requirement_id: item.requirementId,
+    status: item.status,
+    matched_evidence_ids: item.matchedEvidenceIds,
+    requirement_specific_strength: item.requirementSpecificStrength,
+    gap_severity: item.gapSeverity,
+    gap_resolution: item.gapResolution,
+    actual_work_years: item.actualWorkYears,
+    equivalent_applied_years: item.equivalentAppliedYears,
+    accepted_alternative_snippet: item.acceptedAlternativeSnippet,
+    rationale: item.rationale,
+    gap_note: item.gapNote,
+  })),
+});
 const openAIReply = (payload, extra = {}) => new Response(JSON.stringify({
   status: "completed",
   output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(payload) }] }],
@@ -126,6 +140,10 @@ for (const scenario of [EN, AR]) {
   }
   assert.deepEqual(m.OPENAI_EVIDENCE_SCHEMA.properties.evidence.items.properties.tier.enum, [...m.EVIDENCE_TIERS]);
   assert.deepEqual(m.OPENAI_MATCH_SCHEMA.properties.matches.items.properties.status.enum, [...m.MATCH_STATUSES]);
+  const matchProps = m.OPENAI_MATCH_SCHEMA.properties.matches.items.properties;
+  assert.deepEqual(matchProps.requirement_specific_strength.enum, [...m.REQUIREMENT_STRENGTHS]);
+  assert.deepEqual(matchProps.gap_severity.enum, [...m.GAP_SEVERITIES]);
+  assert.deepEqual(matchProps.gap_resolution.enum, [...m.GAP_RESOLUTIONS]);
   assert.ok(!m.OPENAI_EVIDENCE_SCHEMA.properties.evidence.items.properties.source_field.enum.includes("target_roles"));
 }
 

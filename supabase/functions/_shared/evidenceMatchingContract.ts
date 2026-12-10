@@ -1,4 +1,4 @@
-// Candidate Evidence + Requirement Match Contracts — DRAFT v0, pending joint
+// Candidate Evidence + Requirement Match Contracts — DRAFT v1, pending joint
 // sign-off (Karim + Nesma). Build Plan §6 Phases 2–3, §7 "Requirement Match
 // Contract", Cycle 2.
 //
@@ -10,12 +10,27 @@
 // - Matches may only cite evidence ids that exist.
 // - MET requires at least one substantiated evidence item. A claim is never MET.
 // - MISSING and UNKNOWN cite no evidence and must explain the gap.
-// - An eligibility barrier (isDisqualifier) can never be waved off as NOT_APPLICABLE.
+// - An eligibility barrier (DISQUALIFIER) can never be waved off as
+//   NOT_APPLICABLE, and can never be compensated or transferred.
+// - requirementSpecificStrength is the AI's reading of how well the cited
+//   evidence proves THIS requirement, capped by what was cited: no
+//   substantiated evidence, no MODERATE / STRONG.
+// - gapSeverity is capped by the requirement's priority (a NICE_TO_HAVE gap is
+//   at most MINOR; only MANDATORY / DISQUALIFIER gaps can be CRITICAL). A
+//   proven-missing DISQUALIFIER is always CRITICAL + NON_BRIDGEABLE.
+// - TRANSFERABLE / COMPENSABLE need cited substantiated evidence; an UNKNOWN
+//   gap is always BRIDGEABLE (missing information, not a missing qualification).
+// - Years are split: actualWorkYears (paid / formal work, needs DIRECT_WORK
+//   evidence) vs equivalentAppliedYears (projects, internships, hands-on
+//   practice, needs APPLIED_PROJECT / HANDS_ON_PRACTICE evidence). MET on a
+//   years requirement must clear minYears under the posting's experienceType.
+// - MET on a qualification requirement needs FORMAL_TRAINING evidence or an
+//   accepted alternative the posting itself states, quoted verbatim.
 
 import { JobRequirement, normalizeForSnippetMatch } from "./jobRequirementContract.ts";
 
-export const CANDIDATE_EVIDENCE_CONTRACT_VERSION = "candidate-evidence.v0";
-export const REQUIREMENT_MATCH_CONTRACT_VERSION = "requirement-match.v0";
+export const CANDIDATE_EVIDENCE_CONTRACT_VERSION = "candidate-evidence.v1";
+export const REQUIREMENT_MATCH_CONTRACT_VERSION = "requirement-match.v1";
 
 // ---------------------------------------------------------------------------
 // Candidate profile (the server-loaded career profile, never the request body)
@@ -33,10 +48,10 @@ export const EVIDENCE_SOURCE_FIELDS = ["professionalSummary", "skills", "experie
 export type EvidenceSourceField = (typeof EVIDENCE_SOURCE_FIELDS)[number];
 
 export const EVIDENCE_TIERS = [
-  "DIRECT_WORK", // paid work, internship, freelance with described output
+  "DIRECT_WORK", // paid or formal employment, or freelance with described output
   "APPLIED_PROJECT", // a built/delivered project with a concrete artifact or result
   "FORMAL_TRAINING", // degree, certified course, bootcamp
-  "HANDS_ON_PRACTICE", // volunteering, practice, apprenticeship with described activity
+  "HANDS_ON_PRACTICE", // internship, volunteering, practice, apprenticeship with described activity
   "CLAIMED_SKILL", // stated skill with no described use
   "UNVERIFIED", // self-description without specifics
 ] as const;
@@ -67,15 +82,54 @@ export type CandidateEvidenceSet = {
 export const MATCH_STATUSES = ["MET", "PARTIALLY_MET", "MISSING", "UNKNOWN", "NOT_APPLICABLE"] as const;
 export type MatchStatus = (typeof MATCH_STATUSES)[number];
 
+/** How well the cited evidence proves this specific requirement (not the tier alone). */
+export const REQUIREMENT_STRENGTHS = ["STRONG", "MODERATE", "WEAK", "NONE"] as const;
+export type RequirementSpecificStrength = (typeof REQUIREMENT_STRENGTHS)[number];
+
+export const GAP_SEVERITIES = ["NONE", "MINOR", "MODERATE", "CRITICAL"] as const;
+export type GapSeverity = (typeof GAP_SEVERITIES)[number];
+
+/**
+ * TRANSFERABLE: the same capability is shown in another context.
+ * BRIDGEABLE: closable with targeted, short effort (or a clarification).
+ * COMPENSABLE: the shortfall is offset by other proof (e.g. applied projects for years).
+ * NON_BRIDGEABLE: cannot reasonably be closed before applying.
+ */
+export const GAP_RESOLUTIONS = ["NONE", "TRANSFERABLE", "BRIDGEABLE", "COMPENSABLE", "NON_BRIDGEABLE"] as const;
+export type GapResolution = (typeof GAP_RESOLUTIONS)[number];
+
 export type RequirementMatchItem = {
   requirementId: string;
   status: MatchStatus;
   matchedEvidenceIds: string[];
+  requirementSpecificStrength: RequirementSpecificStrength;
+  gapSeverity: GapSeverity;
+  gapResolution: GapResolution;
+  /** Paid / formal work years shown. Numbers only on a requirement with stated minYears; null otherwise or when UNKNOWN. */
+  actualWorkYears: number | null;
+  /** Project / internship / hands-on years shown. Same presence rule as actualWorkYears. */
+  equivalentAppliedYears: number | null;
+  /** Verbatim copy of one of the requirement's acceptedAlternatives snippets this match relies on, or null. */
+  acceptedAlternativeSnippet: string | null;
   /** Why this status: user-facing, in the user's language. */
   rationale: string;
   /** What is missing and how it could be shown. Required for PARTIALLY_MET / MISSING / UNKNOWN; null otherwise. */
   gapNote: string | null;
 };
+
+/** Highest severity a gap may have, by requirement priority. */
+export const MAX_GAP_SEVERITY_BY_PRIORITY = {
+  DISQUALIFIER: "CRITICAL",
+  MANDATORY: "CRITICAL",
+  PREFERRED: "MODERATE",
+  NICE_TO_HAVE: "MINOR",
+} as const satisfies Record<JobRequirement["priority"], GapSeverity>;
+
+export const WORK_YEAR_TIERS: ReadonlySet<EvidenceTier> = new Set(["DIRECT_WORK"]);
+export const APPLIED_YEAR_TIERS: ReadonlySet<EvidenceTier> = new Set(["APPLIED_PROJECT", "HANDS_ON_PRACTICE"]);
+
+/** Share of equivalentAppliedYears that may count toward MET, by the posting's experienceType. */
+export const MET_EQUIVALENT_YEARS_SHARE = { PROFESSIONAL: 0, UNSPECIFIED: 0, RELEVANT: 1 } as const;
 
 export type RequirementMatchSet = {
   contractVersion: typeof REQUIREMENT_MATCH_CONTRACT_VERSION;
@@ -91,6 +145,7 @@ export const EVIDENCE_MATCHING_LIMITS = {
   narrativeExcerptMinChars: 3,
   rationaleMaxChars: 400,
   gapNoteMaxChars: 400,
+  yearsMax: 50,
 } as const;
 
 export type EvidenceContractErrorCode =
@@ -119,7 +174,25 @@ export type EvidenceContractErrorCode =
   | "evidence_on_not_applicable"
   | "gap_note_required"
   | "gap_note_not_allowed"
-  | "disqualifier_not_applicable";
+  | "disqualifier_not_applicable"
+  | "out_of_range"
+  | "strength_status_mismatch"
+  | "strength_exceeds_evidence"
+  | "severity_status_mismatch"
+  | "severity_exceeds_priority"
+  | "resolution_severity_mismatch"
+  | "resolution_without_evidence"
+  | "unknown_gap_must_be_bridgeable"
+  | "disqualifier_gap_mismatch"
+  | "disqualifier_not_compensable"
+  | "experience_years_required"
+  | "experience_years_not_allowed"
+  | "years_without_work_evidence"
+  | "years_without_applied_evidence"
+  | "met_below_min_years"
+  | "met_without_credential_evidence"
+  | "unknown_alternative"
+  | "alternative_without_evidence";
 
 export type EvidenceContractError = { path: string; code: EvidenceContractErrorCode };
 export type EvidenceContractValidation<T> = { ok: true; value: T } | { ok: false; errors: EvidenceContractError[] };
@@ -225,8 +298,117 @@ export function validateCandidateEvidenceSet(value: unknown, profile: CandidateP
 // ---------------------------------------------------------------------------
 // Match validation
 // ---------------------------------------------------------------------------
-const MATCH_KEYS = ["requirementId", "status", "matchedEvidenceIds", "rationale", "gapNote"] as const;
+const MATCH_KEYS = [
+  "requirementId",
+  "status",
+  "matchedEvidenceIds",
+  "requirementSpecificStrength",
+  "gapSeverity",
+  "gapResolution",
+  "actualWorkYears",
+  "equivalentAppliedYears",
+  "acceptedAlternativeSnippet",
+  "rationale",
+  "gapNote",
+] as const;
 const NEEDS_GAP_NOTE: ReadonlySet<MatchStatus> = new Set(["PARTIALLY_MET", "MISSING", "UNKNOWN"]);
+const NO_STRENGTH_STATUSES: ReadonlySet<MatchStatus> = new Set(["MISSING", "UNKNOWN", "NOT_APPLICABLE"]);
+const NO_GAP_STATUSES: ReadonlySet<MatchStatus> = new Set(["MET", "NOT_APPLICABLE"]);
+const severityRank = (severity: GapSeverity) => GAP_SEVERITIES.indexOf(severity);
+
+/**
+ * Cross-field rules for one structurally valid match. Cycle 3 re-validates its
+ * input through validateRequirementMatchSet, so these rules hold there too.
+ */
+function checkMatchSemantics(
+  match: Omit<RequirementMatchItem, "rationale" | "gapNote">,
+  requirement: JobRequirement,
+  cited: readonly CandidateEvidenceItem[],
+  path: string,
+  errors: EvidenceContractError[],
+) {
+  const { status, requirementSpecificStrength: strength, gapSeverity: severity, gapResolution: resolution } = match;
+  const disqualifier = requirement.priority === "DISQUALIFIER";
+  const substantiated = cited.some((item) => item.isSubstantiated);
+
+  // Strength: only supported statuses carry one, and it is capped by what was cited.
+  if (NO_STRENGTH_STATUSES.has(status) !== (strength === "NONE")) {
+    errors.push({ path: `${path}.requirementSpecificStrength`, code: "strength_status_mismatch" });
+  } else if ((strength === "STRONG" || strength === "MODERATE") && !substantiated) {
+    errors.push({ path: `${path}.requirementSpecificStrength`, code: "strength_exceeds_evidence" });
+  }
+
+  // Severity: present exactly when there is a gap, capped by priority.
+  if (NO_GAP_STATUSES.has(status) !== (severity === "NONE")) {
+    errors.push({ path: `${path}.gapSeverity`, code: "severity_status_mismatch" });
+  } else if (severityRank(severity) > severityRank(MAX_GAP_SEVERITY_BY_PRIORITY[requirement.priority])) {
+    errors.push({ path: `${path}.gapSeverity`, code: "severity_exceeds_priority" });
+  }
+
+  // Resolution.
+  if ((severity === "NONE") !== (resolution === "NONE")) {
+    errors.push({ path: `${path}.gapResolution`, code: "resolution_severity_mismatch" });
+  } else if (disqualifier && (resolution === "COMPENSABLE" || resolution === "TRANSFERABLE")) {
+    errors.push({ path: `${path}.gapResolution`, code: "disqualifier_not_compensable" });
+  } else if ((resolution === "COMPENSABLE" || resolution === "TRANSFERABLE") && !substantiated) {
+    errors.push({ path: `${path}.gapResolution`, code: "resolution_without_evidence" });
+  } else if (status === "UNKNOWN" && resolution !== "BRIDGEABLE") {
+    errors.push({ path: `${path}.gapResolution`, code: "unknown_gap_must_be_bridgeable" });
+  }
+  if (disqualifier && status === "MISSING" && (severity !== "CRITICAL" || resolution !== "NON_BRIDGEABLE")) {
+    errors.push({ path: `${path}.gapSeverity`, code: "disqualifier_gap_mismatch" });
+  }
+
+  // Years: numbers exactly on a stated-years requirement that is not UNKNOWN / NOT_APPLICABLE.
+  const actual = match.actualWorkYears;
+  const equivalent = match.equivalentAppliedYears;
+  const yearsExpected = requirement.experience !== null && status !== "UNKNOWN" && status !== "NOT_APPLICABLE";
+  if (!yearsExpected) {
+    if (actual !== null || equivalent !== null) errors.push({ path: `${path}.actualWorkYears`, code: "experience_years_not_allowed" });
+  } else if (actual === null || equivalent === null) {
+    errors.push({ path: `${path}.actualWorkYears`, code: "experience_years_required" });
+  } else {
+    if (actual > 0 && !cited.some((item) => WORK_YEAR_TIERS.has(item.tier))) {
+      errors.push({ path: `${path}.actualWorkYears`, code: "years_without_work_evidence" });
+    }
+    if (equivalent > 0 && !cited.some((item) => APPLIED_YEAR_TIERS.has(item.tier))) {
+      errors.push({ path: `${path}.equivalentAppliedYears`, code: "years_without_applied_evidence" });
+    }
+    const experience = requirement.experience!;
+    if (status === "MET" && actual + equivalent * MET_EQUIVALENT_YEARS_SHARE[experience.experienceType] < experience.minYears) {
+      errors.push({ path: `${path}.status`, code: "met_below_min_years" });
+    }
+  }
+
+  // Accepted alternative: must be one the posting states, and must be backed by proof.
+  const alternative = match.acceptedAlternativeSnippet;
+  if (alternative !== null) {
+    const needle = normalizeForSnippetMatch(alternative);
+    if (!requirement.acceptedAlternatives.some((item) => normalizeForSnippetMatch(item.sourceSnippet) === needle)) {
+      errors.push({ path: `${path}.acceptedAlternativeSnippet`, code: "unknown_alternative" });
+    } else if (!substantiated || (status !== "MET" && status !== "PARTIALLY_MET")) {
+      errors.push({ path: `${path}.acceptedAlternativeSnippet`, code: "alternative_without_evidence" });
+    }
+  }
+
+  // A degree / certificate is MET by a credential, or by an alternative the posting accepts.
+  if (status === "MET" && requirement.qualification !== null && alternative === null && !cited.some((item) => item.tier === "FORMAL_TRAINING")) {
+    errors.push({ path: `${path}.status`, code: "met_without_credential_evidence" });
+  }
+}
+
+function checkYears(value: unknown, path: string, errors: EvidenceContractError[]): boolean {
+  if (value === null) return true;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    errors.push({ path, code: "wrong_type" });
+    return false;
+  }
+  if (value < 0 || value > EVIDENCE_MATCHING_LIMITS.yearsMax) {
+    errors.push({ path, code: "out_of_range" });
+    return false;
+  }
+  return true;
+}
 
 export function validateRequirementMatchSet(
   value: unknown,
@@ -285,10 +467,42 @@ export function validateRequirementMatchSet(
             errors.push({ path: `${path}.matchedEvidenceIds`, code: "evidence_on_missing_or_unknown" });
           }
           if (status === "NOT_APPLICABLE" && ids.length > 0) errors.push({ path: `${path}.matchedEvidenceIds`, code: "evidence_on_not_applicable" });
-          if (status === "NOT_APPLICABLE" && requirement?.isDisqualifier) {
+          if (status === "NOT_APPLICABLE" && requirement?.priority === "DISQUALIFIER") {
             errors.push({ path: `${path}.status`, code: "disqualifier_not_applicable" });
           }
         }
+      }
+
+      const strengthOk = isOneOf(REQUIREMENT_STRENGTHS, item.requirementSpecificStrength);
+      if (!strengthOk) errors.push({ path: `${path}.requirementSpecificStrength`, code: "invalid_enum" });
+      const severityOk = isOneOf(GAP_SEVERITIES, item.gapSeverity);
+      if (!severityOk) errors.push({ path: `${path}.gapSeverity`, code: "invalid_enum" });
+      const resolutionOk = isOneOf(GAP_RESOLUTIONS, item.gapResolution);
+      if (!resolutionOk) errors.push({ path: `${path}.gapResolution`, code: "invalid_enum" });
+      const yearsOk = checkYears(item.actualWorkYears, `${path}.actualWorkYears`, errors) &&
+        checkYears(item.equivalentAppliedYears, `${path}.equivalentAppliedYears`, errors);
+      const alternativeOk = item.acceptedAlternativeSnippet === null ||
+        checkText(item.acceptedAlternativeSnippet, `${path}.acceptedAlternativeSnippet`, 1, EVIDENCE_MATCHING_LIMITS.excerptMaxChars, errors);
+      // Cross-field rules only run on a structurally sound item, so one bad field
+      // doesn't cascade into a list of unrelated semantic errors.
+      if (errors.length === before && requirement && statusOk && strengthOk && severityOk && resolutionOk && yearsOk && alternativeOk) {
+        checkMatchSemantics(
+          {
+            requirementId: requirement.id,
+            status,
+            matchedEvidenceIds: item.matchedEvidenceIds as string[],
+            requirementSpecificStrength: item.requirementSpecificStrength as RequirementSpecificStrength,
+            gapSeverity: item.gapSeverity as GapSeverity,
+            gapResolution: item.gapResolution as GapResolution,
+            actualWorkYears: item.actualWorkYears as number | null,
+            equivalentAppliedYears: item.equivalentAppliedYears as number | null,
+            acceptedAlternativeSnippet: typeof item.acceptedAlternativeSnippet === "string" ? item.acceptedAlternativeSnippet.trim() : null,
+          },
+          requirement,
+          cited,
+          path,
+          errors,
+        );
       }
 
       checkText(item.rationale, `${path}.rationale`, 1, EVIDENCE_MATCHING_LIMITS.rationaleMaxChars, errors);
@@ -305,6 +519,12 @@ export function validateRequirementMatchSet(
         requirementId: item.requirementId as string,
         status,
         matchedEvidenceIds: [...(item.matchedEvidenceIds as string[])],
+        requirementSpecificStrength: item.requirementSpecificStrength as RequirementSpecificStrength,
+        gapSeverity: item.gapSeverity as GapSeverity,
+        gapResolution: item.gapResolution as GapResolution,
+        actualWorkYears: item.actualWorkYears as number | null,
+        equivalentAppliedYears: item.equivalentAppliedYears as number | null,
+        acceptedAlternativeSnippet: typeof item.acceptedAlternativeSnippet === "string" ? item.acceptedAlternativeSnippet.trim() : null,
         rationale: (item.rationale as string).trim(),
         gapNote: typeof item.gapNote === "string" ? item.gapNote.trim() : null,
       });
