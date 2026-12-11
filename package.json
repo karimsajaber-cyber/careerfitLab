@@ -13,6 +13,7 @@
     "test:job-parser": "node supabase/functions/_shared/jobRequirementParser.test.mjs",
     "test:evidence-matching": "node supabase/functions/_shared/evidenceMatching.test.mjs && node supabase/functions/_shared/evidenceMatchingWiring.test.mjs",
     "test:evaluation-decision": "node supabase/functions/_shared/evaluationDecision.test.mjs",
+    "test:evaluation-pipeline": "node supabase/functions/_shared/evaluationPipeline.test.mjs",
     "test:semantic-validation": "node supabase/functions/_shared/semanticValidationPhase2.test.mjs",
     "test:semantic-integration": "node supabase/functions/_shared/semanticIntegration.test.mjs",
     "test:semantic-provider-eval": "node supabase/functions/_shared/semanticProviderQualityEvaluation.test.mjs",
