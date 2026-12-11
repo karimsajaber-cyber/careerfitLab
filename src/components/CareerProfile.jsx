@@ -741,7 +741,10 @@ export default function CareerProfile({ language = "ar", onLanguageChange }) {
     <div className="career-profile-page" dir={isArabic ? "rtl" : "ltr"} lang={isArabic ? "ar" : "en"}>
       <header className="site-header">
         <a className="brand" href="/"><b>CL</b><span>CareerFit Lab</span></a>
-        <button type="button" className="lang" onClick={() => onLanguageChange?.(isArabic ? "en" : "ar")}>{isArabic ? "EN" : "العربية"}</button>
+        <div className="site-header__actions">
+          <a className="site-header__profile-link" href="/job-analysis">{isArabic ? "تحليل وظيفة" : "Job Analysis"}</a>
+          <button type="button" className="lang" onClick={() => onLanguageChange?.(isArabic ? "en" : "ar")}>{isArabic ? "EN" : "العربية"}</button>
+        </div>
       </header>
       <main className="career-profile">
         <section className="career-profile__intro">
