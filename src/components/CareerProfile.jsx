@@ -13,6 +13,7 @@ import {
   normalizeProfessionalText,
 } from "../lib/professionalDataValidation";
 import { useUserAuth } from "./UserAuthProvider";
+import SiteHeader from "./SiteHeader";
 import { validateCareerFitPassword } from "../lib/passwordPolicy";
 
 const MAX_TEXT_LENGTH = 2000;
@@ -739,13 +740,7 @@ export default function CareerProfile({ language = "ar", onLanguageChange }) {
 
   return (
     <div className="career-profile-page" dir={isArabic ? "rtl" : "ltr"} lang={isArabic ? "ar" : "en"}>
-      <header className="site-header">
-        <a className="brand" href="/"><b>CL</b><span>CareerFit Lab</span></a>
-        <div className="site-header__actions">
-          <a className="site-header__profile-link" href="/job-analysis">{isArabic ? "تحليل وظيفة" : "Job Analysis"}</a>
-          <button type="button" className="lang" onClick={() => onLanguageChange?.(isArabic ? "en" : "ar")}>{isArabic ? "EN" : "العربية"}</button>
-        </div>
-      </header>
+      <SiteHeader language={language} active="career-profile" onLanguageChange={onLanguageChange} />
       <main className="career-profile">
         <section className="career-profile__intro">
           <span className="eyebrow">{copy.eyebrow}</span>
