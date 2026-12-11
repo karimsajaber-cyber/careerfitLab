@@ -171,7 +171,8 @@ const LIST_FIELDS = [
   ["skills", "skills"],
 ] as const;
 
-function readStoredProfile(stored: unknown, errors: InputError[]): CandidateProfile | null {
+/** Reads the stored (snake_case) career profile; problems go to errors. Also used by the evaluation pipeline. */
+export function readStoredProfile(stored: unknown, errors: InputError[]): CandidateProfile | null {
   if (!isObject(stored)) {
     errors.push({ path: "profile", code: "not_an_object" });
     return null;
