@@ -18,6 +18,7 @@
     "test:semantic-integration": "node supabase/functions/_shared/semanticIntegration.test.mjs",
     "test:semantic-provider-eval": "node supabase/functions/_shared/semanticProviderQualityEvaluation.test.mjs",
     "eval:semantic-provider": "node supabase/functions/_shared/semanticProviderQualityEvaluation.mjs",
+    "benchmark:evaluation": "node scripts/runEvaluationBenchmark.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

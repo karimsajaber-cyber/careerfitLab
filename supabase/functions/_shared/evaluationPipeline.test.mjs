@@ -822,7 +822,9 @@ for (const [failure, status, error, retryable] of [
 // ---------------------------------------------------------------------------
 // 10. Supabase repository: strict RPC answers, argument mapping, SQL parity.
 // ---------------------------------------------------------------------------
-const sql = await readFile(path.resolve("supabase/job_evaluation_phase_3_review.sql"), "utf8");
+// Normalize line endings: a Windows checkout (core.autocrlf=true) yields CRLF,
+// and the invariants below match on line boundaries.
+const sql = (await readFile(path.resolve("supabase/job_evaluation_phase_3_review.sql"), "utf8")).replace(/\r\n?/g, "\n");
 const sqlParams = (name) => {
   const definition = sql.match(new RegExp(`create or replace function public\\.${name}\\(([\\s\\S]*?)\\)\\s*returns`))[1];
   return definition.split(",").map((part) => part.trim().split(/\s+/));
