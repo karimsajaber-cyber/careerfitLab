@@ -35,7 +35,7 @@ import { SAMPLE_JOB_DESCRIPTION, buildSampleJobAnalysisResponse } from "../data/
 // re-validates; this only saves a round trip for obvious input mistakes.
 const JOB_DESCRIPTION_MIN_CHARS = 80;
 const JOB_DESCRIPTION_MAX_CHARS = 20000;
-const LOADING_STEP_MS = 7000;
+const IDEMPOTENCY_STORAGE_KEY = "careerfit.jobAnalysis.idempotency.v1";
 const ICON = { size: 16, strokeWidth: 2, "aria-hidden": true };
 
 const COPY = {
@@ -261,6 +261,35 @@ function createIdempotencyKey() {
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+// The (posting, language) -> idempotencyKey binding lives in sessionStorage so a
+// page refresh followed by the same submit replays the stored run instead of
+// spending quota again. Only one binding is kept, scoped to the signed-in user,
+// and the posting is stored as a SHA-256 digest, never as text.
+async function fingerprintOf(userId, text, requestLanguage) {
+  const source = `${userId}\u0000${requestLanguage}\u0000${text}`;
+  if (typeof crypto === "undefined" || !crypto.subtle) return source;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function readStoredIdempotency() {
+  try {
+    const stored = JSON.parse(window.sessionStorage.getItem(IDEMPOTENCY_STORAGE_KEY) ?? "null");
+    return stored && typeof stored.fingerprint === "string" && typeof stored.key === "string" ? stored : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredIdempotency(binding) {
+  try {
+    if (binding) window.sessionStorage.setItem(IDEMPOTENCY_STORAGE_KEY, JSON.stringify(binding));
+    else window.sessionStorage.removeItem(IDEMPOTENCY_STORAGE_KEY);
+  } catch {
+    // Storage unavailable (private mode, quota): the in-memory binding still dedupes this page load.
+  }
 }
 
 // Maps the edge function's error contract (evaluationPipelineHandler.ts /
@@ -834,9 +863,8 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
   const [result, setResult] = useState(null);
   const [failure, setFailure] = useState(null);
   const [inputError, setInputError] = useState("");
-  const [loadingStep, setLoadingStep] = useState(0);
   const requestSequence = useRef(0);
-  const idempotency = useRef({ fingerprint: null, key: null });
+  const idempotency = useRef(null);
   const reportRef = useRef(null);
   const textareaId = "job-analysis-description";
 
@@ -849,13 +877,6 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
       setPhase("done");
     }
   }, []);
-
-  useEffect(() => {
-    if (phase !== "loading") return undefined;
-    setLoadingStep(0);
-    const timer = window.setInterval(() => setLoadingStep((step) => Math.min(step + 1, copy.loadingSteps.length - 1)), LOADING_STEP_MS);
-    return () => window.clearInterval(timer);
-  }, [phase, copy.loadingSteps.length]);
 
   useEffect(() => {
     if (phase === "done" || phase === "error") reportRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -871,16 +892,28 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
   const lengthState = trimmedLength === 0 ? "empty" : trimmedLength < JOB_DESCRIPTION_MIN_CHARS ? "short" : trimmedLength > JOB_DESCRIPTION_MAX_CHARS ? "over" : "ready";
   const lengthText = { empty: copy.lengthEmpty, short: copy.lengthShort(JOB_DESCRIPTION_MIN_CHARS - trimmedLength), ready: copy.lengthReady, over: copy.lengthOver }[lengthState];
 
-  // One key per (posting, language): a retry or double submit replays the
-  // stored run instead of spending quota. Editing the posting starts a new run.
-  const idempotencyKeyFor = (text, requestLanguage) => {
-    const fingerprint = `${requestLanguage}\u0000${text}`;
-    if (idempotency.current.fingerprint !== fingerprint) idempotency.current = { fingerprint, key: createIdempotencyKey() };
+  // One key per (user, posting, language): a retry, double submit or page
+  // refresh replays the stored run instead of spending quota. Editing or
+  // clearing the posting starts a new run.
+  const idempotencyKeyFor = async (userId, text, requestLanguage) => {
+    const fingerprint = await fingerprintOf(userId, text, requestLanguage);
+    const current = idempotency.current ?? readStoredIdempotency();
+    if (current?.fingerprint === fingerprint) {
+      idempotency.current = current;
+      return current.key;
+    }
+    idempotency.current = { fingerprint, key: createIdempotencyKey() };
+    writeStoredIdempotency(idempotency.current);
     return idempotency.current.key;
   };
 
+  const forgetIdempotencyKey = () => {
+    idempotency.current = null;
+    writeStoredIdempotency(null);
+  };
+
   const fail = (code, fieldErrors = []) => {
-    if (!RETRYABLE_ERRORS.has(code)) idempotency.current = { fingerprint: null, key: null };
+    if (!RETRYABLE_ERRORS.has(code)) forgetIdempotencyKey();
     setFailure({ code, fieldErrors });
     setPhase("error");
   };
@@ -920,9 +953,11 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
         fail("unauthorized");
         return;
       }
+      const idempotencyKey = await idempotencyKeyFor(sessionData.session.user.id, text, lang);
+      if (requestId !== requestSequence.current) return;
       const { data, error } = await userSupabase.functions.invoke("evaluate-job-fit", {
         headers: { Authorization: `Bearer ${sessionData.session.access_token}` },
-        body: { language: lang, jobDescription: text, idempotencyKey: idempotencyKeyFor(text, lang) },
+        body: { language: lang, jobDescription: text, idempotencyKey },
       });
       if (requestId !== requestSequence.current) return;
       if (error || !data?.ok) {
@@ -981,7 +1016,7 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
               <p>{copy.composerHint}</p>
             </div>
             {jobDescription && (
-              <button type="button" className="text-button" onClick={() => { setJobDescription(""); setInputError(""); }} disabled={isLoading}>
+              <button type="button" className="text-button" onClick={() => { setJobDescription(""); setInputError(""); forgetIdempotencyKey(); }} disabled={isLoading}>
                 <Eraser size={14} aria-hidden="true" />{copy.clear}
               </button>
             )}
@@ -991,7 +1026,7 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
             id={textareaId}
             dir="auto"
             value={jobDescription}
-            onChange={(event) => { setJobDescription(event.target.value); if (inputError) setInputError(""); }}
+            onChange={(event) => { setJobDescription(event.target.value); if (inputError) setInputError(""); if (!event.target.value.trim()) forgetIdempotencyKey(); }}
             placeholder={copy.placeholder}
             maxLength={JOB_DESCRIPTION_MAX_CHARS + 2000}
             disabled={isLoading}
@@ -1035,10 +1070,14 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
                 <span className="spinner" aria-hidden="true" />
                 <h2>{copy.loadingTitle}</h2>
               </div>
+              {/* evaluate-job-fit is a single request with no progress events, so
+                  every stage stays in progress until the response arrives; the
+                  finished report then replaces this card. No stage is ever
+                  marked done on a client-side timer. */}
               <ol className="progress-steps">
-                {copy.loadingSteps.map((step, index) => (
-                  <li key={step} className={index < loadingStep ? "is-done" : index === loadingStep ? "is-active" : ""}>
-                    <span className="progress-steps__dot" aria-hidden="true">{index < loadingStep && <CircleCheck size={14} />}</span>
+                {copy.loadingSteps.map((step) => (
+                  <li key={step} className="is-active">
+                    <span className="progress-steps__dot" aria-hidden="true" />
                     {step}
                   </li>
                 ))}
