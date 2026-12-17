@@ -292,7 +292,7 @@ for (const scenario of [EN, AR]) {
   for (const secret of ["candidate@example.test", "Test Candidate", "verified-user", "target_roles", "full_name"]) {
     assert.ok(!everythingSent.includes(secret), `provider never receives ${secret}`);
   }
-  assert.deepEqual(Object.keys(JSON.parse(openai.sent[1].body.input).profile).sort(), ["education_summary", "experience_summary", "professional_summary", "skills"]);
+  assert.deepEqual(Object.keys(JSON.parse(openai.sent[1].body.input).profile).sort(), ["education_summary", "experience_summary", "languages", "professional_summary", "skills"]);
   assert.ok(!openai.sent[0].body.input.includes(scenario.candidate.storedProfile.experience_summary), "Cycle 1 never sees the profile");
 
   // Persisted run: one charge, both checkpoints linked to their attempts, usage per step.
@@ -980,6 +980,42 @@ const sqlParams = (name) => {
     assert.equal(references.length, 3, `${name}: rollback + revoke + grant`);
     assert.ok(references.every((reference) => reference === signature), `${name}: signature mismatch (${references} vs ${signature})`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Cost review SQL: complete_job_evaluation changes by exactly one line.
+// ---------------------------------------------------------------------------
+{
+  const costSql = (await readFile(path.resolve("supabase/job_evaluation_cost_review.sql"), "utf8")).replace(/\r\n?/g, "\n");
+  const costCode = costSql.replace(/^\s*--.*$/gm, "");
+  assert.match(costSql, /^-- REVIEW ONLY/);
+  assert.match(costSql, /NEVER run against Production/);
+
+  const fnSource = (text, name) => text.match(new RegExp(`create or replace function public\\.${name}\\([\\s\\S]*?\\n\\$\\$;`))[0];
+  const original = fnSource(sql, "complete_job_evaluation");
+  const updated = fnSource(costSql, "complete_job_evaluation");
+  const costLine = "      estimated_cost_usd = public.job_evaluation_estimated_cost_usd(parse_input_tokens, parse_output_tokens, parse_provider_model, matching_input_tokens, matching_output_tokens, matching_provider_model),";
+  const added = updated.split("\n").filter((line) => !original.split("\n").includes(line));
+  assert.deepEqual(added, ["      -- Tokens were written by the checkpoints; a failed run's spend is costed too.", costLine], "only the cost line (and its comment) is new");
+  assert.equal(updated.split("\n").filter((line) => line !== costLine && !line.startsWith("      -- Tokens were written")).join("\n"), original, "every other line is the phase 3 body, in order");
+
+  // Same signature, same service-role-only grants.
+  const signature = sqlParams("complete_job_evaluation").map(([, type]) => type).join(", ");
+  const references = [...costSql.matchAll(/complete_job_evaluation\(\s*(uuid[^)]*)\)/g)].map((match) => match[1].replace(/\s+/g, " ").trim());
+  assert.deepEqual(references, [signature, signature, signature], "pre-check + revoke + grant use the exact signature");
+  assert.match(costCode, new RegExp(`revoke all on function public\\.complete_job_evaluation\\(${signature.replace(/[[\]()]/g, "\\$&")}\\) from public, anon, authenticated`));
+
+  // Price table and cost function: service-role only, no policies, no client grants.
+  assert.match(costCode, /alter table public\.ai_model_prices enable row level security/);
+  assert.match(costCode, /revoke all on table public\.ai_model_prices from public, anon, authenticated/);
+  assert.match(costCode, /revoke all on function public\.job_evaluation_estimated_cost_usd\(integer, integer, text, integer, integer, text\) from public, anon, authenticated/);
+  assert.doesNotMatch(costCode, /create policy/i);
+  assert.doesNotMatch(costCode, /grant [^;]*to [^;]*(anon|authenticated|public)/i);
+  assert.doesNotMatch(costCode, /ai_usage_logs/, "evaluation cost is not written to the chat usage log");
+  // An unpriced model is null, never 0; no step with tokens is null.
+  assert.equal((costCode.match(/if not found then\s+return null;/g) || []).length, 2);
+  assert.match(costCode, /if v_steps = 0 then\s+return null;/);
+  assert.match(costCode, /\('openai\/gpt-5-mini', 0\.25, 2\.00,/);
 }
 
 await rm(dir, { recursive: true, force: true });

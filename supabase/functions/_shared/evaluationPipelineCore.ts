@@ -347,7 +347,8 @@ export function parseJobEvaluationRequest(body: unknown, serverMonth: string): {
 }
 
 function hasEvidenceFields(profile: CandidateProfile): boolean {
-  return EVIDENCE_SOURCE_FIELDS.some((field) => (field === "skills" ? profile.skills.length > 0 : profile[field].length > 0));
+  // Listed languages alone are not enough to evaluate a profile.
+  return EVIDENCE_SOURCE_FIELDS.some((field) => field !== "languages" && profile[field].length > 0);
 }
 
 /** Deterministic per-request key: same inputs (and same optional idempotencyKey) -> same run. */

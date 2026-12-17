@@ -5,7 +5,8 @@
 // Rules enforced deterministically here (never left to the AI):
 // - Every evidence item quotes its own profile field word for word.
 // - isSubstantiated is derived from the tier, not chosen by the AI. A skills-list
-//   entry is always a CLAIMED_SKILL: listing a skill is not proof of it.
+//   or languages-list entry is always a CLAIMED_SKILL: listing a skill or a
+//   language is not proof of it.
 // - Every requirement gets exactly one match; nothing is dropped silently.
 // - Matches may only cite evidence ids that exist.
 // - MET requires at least one substantiated evidence item. A claim is never MET.
@@ -48,11 +49,17 @@ export type CandidateProfile = {
   /** Aspirations, not evidence: never a sourceField. */
   targetRoles: string[];
   skills: string[];
+  /** Languages the candidate lists; each entry is a claim, like a skill. */
+  languages: string[];
   experienceSummary: string;
   educationSummary: string;
 };
 
-export const EVIDENCE_SOURCE_FIELDS = ["professionalSummary", "skills", "experienceSummary", "educationSummary"] as const;
+export const EVIDENCE_SOURCE_FIELDS = ["professionalSummary", "skills", "languages", "experienceSummary", "educationSummary"] as const;
+/** List fields: each entry is one claim, matched within a single entry. */
+export const EVIDENCE_LIST_SOURCE_FIELDS = ["skills", "languages"] as const;
+const isListSourceField = (field: string): field is (typeof EVIDENCE_LIST_SOURCE_FIELDS)[number] =>
+  (EVIDENCE_LIST_SOURCE_FIELDS as readonly string[]).includes(field);
 export type EvidenceSourceField = (typeof EVIDENCE_SOURCE_FIELDS)[number];
 
 export const EVIDENCE_TIERS = [
@@ -223,6 +230,7 @@ export type EvidenceContractErrorCode =
   | "excerpt_not_in_source_field"
   | "substantiation_mismatch"
   | "skills_entry_must_be_claimed"
+  | "languages_entry_must_be_claimed"
   | "unknown_requirement_id"
   | "duplicate_requirement_match"
   | "requirement_not_matched"
@@ -282,14 +290,14 @@ function checkText(value: unknown, path: string, min: number, max: number, error
 
 /**
  * Verbatim check against ONE profile field. Narratives: contiguous excerpt.
- * Skills: must sit inside a single list entry (no stitching entries together);
- * short skills such as "R", "QA", "C#" are allowed.
+ * Skills and languages: must sit inside a single list entry (no stitching
+ * entries together); short entries such as "R", "QA", "C#" are allowed.
  */
 export function isVerbatimEvidenceExcerpt(excerpt: string, sourceField: EvidenceSourceField, profile: CandidateProfile): boolean {
   const needle = normalizeForSnippetMatch(excerpt);
   if (!needle) return false;
-  if (sourceField === "skills") {
-    return profile.skills.some((skill) => normalizeForSnippetMatch(skill).includes(needle));
+  if (isListSourceField(sourceField)) {
+    return profile[sourceField].some((entry) => normalizeForSnippetMatch(entry).includes(needle));
   }
   if (needle.length < EVIDENCE_MATCHING_LIMITS.narrativeExcerptMinChars) return false;
   return normalizeForSnippetMatch(profile[sourceField]).includes(needle);
@@ -390,6 +398,9 @@ export function validateCandidateEvidenceSet(value: unknown, profile: CandidateP
       }
       if (item.sourceField === "skills" && tierOk && item.tier !== "CLAIMED_SKILL") {
         errors.push({ path: `${path}.tier`, code: "skills_entry_must_be_claimed" });
+      }
+      if (item.sourceField === "languages" && tierOk && item.tier !== "CLAIMED_SKILL") {
+        errors.push({ path: `${path}.tier`, code: "languages_entry_must_be_claimed" });
       }
       const dateText = "dateText" in item && "period" in item
         ? checkDates(item, tierOk ? (item.tier as EvidenceTier) : null, asOf, path, errors)

@@ -81,9 +81,9 @@ for (const scenario of SCENARIOS) {
   assert.equal(summary.counts.MET, summary.metRequirementIds.length);
   assert.equal(Object.values(summary.counts).reduce((a, b) => a + b, 0), matches.matches.length);
 
-  // Privacy: only the four evidence fields reach the provider.
+  // Privacy: only the evidence fields reach the provider.
   const sent = JSON.stringify(calls.extract[0]);
-  assert.deepEqual(Object.keys(calls.extract[0].profile).sort(), ["educationSummary", "experienceSummary", "professionalSummary", "skills"]);
+  assert.deepEqual(Object.keys(calls.extract[0].profile).sort(), ["educationSummary", "experienceSummary", "languages", "professionalSummary", "skills"]);
   assert.ok(!sent.includes("candidate@example.test") && !sent.includes("Test Candidate"), "no name or email");
   assert.ok(!sent.includes(scenario.candidate.storedProfile.target_roles[0]), "target roles are not evidence");
   assert.equal(calls.extract[0].language, scenario.job.language);
@@ -102,7 +102,7 @@ assert.deepEqual([...seenTiers].sort(), [...m.EVIDENCE_TIERS].sort(), "fixtures 
 {
   const built = inputFor(EN);
   assert.equal(built.ok, true);
-  assert.deepEqual(Object.keys(built.input.profile).sort(), ["educationSummary", "experienceSummary", "professionalSummary", "skills", "targetRoles"], "extra stored keys are dropped");
+  assert.deepEqual(Object.keys(built.input.profile).sort(), ["educationSummary", "experienceSummary", "languages", "professionalSummary", "skills", "targetRoles"], "extra stored keys are dropped");
 
   const empty = inputFor(EN, { storedProfile: { target_roles: ["M&E Officer"], skills: [], professional_summary: "  " } });
   assert.equal(empty.ok, false); assert.equal(empty.reason, "profile_incomplete", "target roles alone are not evidence");
@@ -192,6 +192,53 @@ for (const [label, answer] of [["null", null], ["array", []], ["wrong key", { it
   assert.ok(m.validateCandidateEvidenceSet(noAsOf, profile).errors.some((e) => e.code === "missing_field"));
   assert.equal(m.isVerbatimEvidenceExcerpt("QA", "skills", profile), true, "2-character skills are valid excerpts");
   assert.equal(m.isVerbatimEvidenceExcerpt("Ex", "experienceSummary", profile), false, "narrative excerpts need 3+ characters");
+}
+
+// ---------------------------------------------------------------------------
+// Languages: the profile's languages list is evidence, but only ever a claim.
+// (Live E2E: "Good written and spoken English" came back UNKNOWN because the
+// list never reached the provider.)
+// ---------------------------------------------------------------------------
+{
+  const withLanguages = { ...clone(EN.candidate.storedProfile), languages: ["Arabic", " English ", "English", ""] };
+  const built = inputFor(EN, { storedProfile: withLanguages });
+  assert.equal(built.ok, true, JSON.stringify(built));
+  assert.deepEqual(built.input.profile.languages, ["Arabic", "English"], "trimmed, de-duplicated, blanks dropped");
+  assert.deepEqual(inputFor(EN).input.profile.languages, [], "a profile without languages reads as an empty list");
+
+  const onlyLanguages = inputFor(EN, { storedProfile: { target_roles: ["M&E Officer"], skills: [], languages: ["English"] } });
+  assert.equal(onlyLanguages.ok, false);
+  assert.equal(onlyLanguages.reason, "profile_incomplete", "listed languages alone are not enough to evaluate");
+
+  const profile = built.input.profile;
+  const languageItem = (change = {}) => ({
+    contractVersion: m.CANDIDATE_EVIDENCE_CONTRACT_VERSION,
+    asOf: TEST_AS_OF,
+    evidence: [{ id: "ev_1", sourceField: "languages", tier: "CLAIMED_SKILL", sourceExcerpt: "English", isSubstantiated: false, dateText: null, period: null, ...change }],
+  });
+  assert.equal(m.validateCandidateEvidenceSet(languageItem(), profile).ok, true);
+  assert.deepEqual(m.validateCandidateEvidenceSet(languageItem({ sourceExcerpt: "French" }), profile).errors.map((e) => e.code), ["excerpt_not_in_source_field"], "a language not in the list");
+  assert.deepEqual(m.validateCandidateEvidenceSet(languageItem({ sourceExcerpt: "Arabic English" }), profile).errors.map((e) => e.code), ["excerpt_not_in_source_field"], "entries cannot be stitched together");
+  assert.deepEqual(m.validateCandidateEvidenceSet(languageItem({ tier: "FORMAL_TRAINING", isSubstantiated: true }), profile).errors.map((e) => e.code), ["languages_entry_must_be_claimed"]);
+  assert.deepEqual(m.validateCandidateEvidenceSet(languageItem({ isSubstantiated: true }), profile).errors.map((e) => e.code), ["substantiation_mismatch"]);
+
+  // End to end through the core: the list reaches the provider, and a language claim
+  // supports PARTIALLY_MET but never MET on its own.
+  const languageEvidenceId = `ev_${EN.candidate.providerEvidence.length + 1}`;
+  const evidence = { evidence: [...clone(EN.candidate.providerEvidence), { sourceField: "languages", tier: "CLAIMED_SKILL", sourceExcerpt: "English", dateText: null }] };
+  const partial = await run(EN, { evidence, ...withMatch(EN, "req_5", { status: "PARTIALLY_MET", matchedEvidenceIds: [languageEvidenceId], requirementSpecificStrength: "WEAK", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE", gapNote: "Show where you use English at work." }) }, { overrides: { storedProfile: withLanguages } });
+  assert.equal(partial.outcome.ok, true, JSON.stringify(partial.outcome));
+  assert.deepEqual(partial.calls.extract[0].profile.languages, ["Arabic", "English"]);
+  const cited = partial.outcome.result.evidence.evidence.find((item) => item.id === languageEvidenceId);
+  assert.deepEqual([cited.sourceField, cited.tier, cited.isSubstantiated], ["languages", "CLAIMED_SKILL", false]);
+
+  const met = await run(EN, { evidence, ...withMatch(EN, "req_5", { status: "MET", matchedEvidenceIds: [languageEvidenceId], gapNote: null }) }, { overrides: { storedProfile: withLanguages } });
+  assert.equal(met.outcome.reason, "unsupported_match_claim");
+  assert.ok(met.outcome.validationErrorCodes.includes("met_without_substantiated_evidence"));
+
+  const promoted = await run(EN, { evidence: { evidence: [...clone(EN.candidate.providerEvidence), { sourceField: "languages", tier: "DIRECT_WORK", sourceExcerpt: "English", dateText: null }] } }, { overrides: { storedProfile: withLanguages } });
+  assert.equal(promoted.outcome.reason, "malformed_evidence_response");
+  assert.ok(promoted.outcome.validationErrorCodes.includes("languages_entry_must_be_claimed"));
 }
 
 // ---------------------------------------------------------------------------
