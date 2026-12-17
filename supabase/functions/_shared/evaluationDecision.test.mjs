@@ -469,6 +469,33 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.deepEqual(result.readiness.compensatedMandatoryGapIds, ["req_2"]);
   assert.equal(result.gapAnalysis.find((entry) => entry.requirementId === "req_2").fulfilledYears, 1.5833);
   assert.equal(result.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.match(result.competitiveness.compensations[0].text, /تعوّض جزئياً نقص سنوات الخبرة/, "work years below the minimum keep the years wording");
+}
+{
+  // The same 19 verified work months (1.5833 years) against a 1-year minimum: the years are
+  // covered, so the gap is that the work entry doesn't name the domain. The message must say
+  // that and must not claim the years are unmet (live E2E: 1.8333 of 1 years read as "not met").
+  const oneYear = { requirementOverrides: { req_2: { experience: { minYears: 1, experienceType: "UNSPECIFIED", domain: "المحاسبة" } } } };
+  const ar = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, oneYear).result;
+  assert.deepEqual(ar.competitiveness.compensations.map((c) => [c.requirementId, c.basis, c.effectiveYears]), [["req_2", "APPLIED_EXPERIENCE", 1.7708]]);
+  const arText = ar.competitiveness.compensations[0].text;
+  assert.match(arText, /يغطي الحد الأدنى من 1 سنة/);
+  assert.match(arText, /\(1\.6 سنة\)/);
+  assert.match(arText, /لا تذكر «المحاسبة» صراحةً/);
+  assert.doesNotMatch(arText, /نقص سنوات الخبرة|غير مستوفى/);
+
+  const en = evaluate({ ...ARABIC_ACCOUNTANT, language: "en" }, ARABIC_ACCOUNTANT_CANDIDATE, oneYear).result;
+  const enText = en.competitiveness.compensations[0].text;
+  assert.match(enText, /covers the 1-year minimum/);
+  assert.match(enText, /\(1\.6 years\)/);
+  assert.match(enText, /doesn't name المحاسبة explicitly/);
+  assert.doesNotMatch(enText, /do not meet|credited for compensation/);
+
+  // No domain named by the posting: generic wording, still no contradiction.
+  const noDomain = { requirementOverrides: { req_2: { experience: { minYears: 1, experienceType: "UNSPECIFIED", domain: null } } } };
+  const generic = evaluate({ ...ARABIC_ACCOUNTANT, language: "en" }, ARABIC_ACCOUNTANT_CANDIDATE, noDomain).result.competitiveness.compensations[0].text;
+  assert.match(generic, /doesn't say this work was in this area/);
+  assert.doesNotMatch(generic, /do not meet/);
 }
 {
   // Cycle 3 re-verifies the years itself: a payload whose years disagree with the cited
@@ -731,6 +758,13 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   reject((i) => (i.requirementParseResult.contractVersion = "job-requirements.v0"), "invalid_requirements", "wrong_contract_version");
   reject((i) => (i.requirementParseResult.requirements = []), "no_requirements");
   reject((i) => (i.profile.fullName = "Leak"), "invalid_profile", "unknown_key");
+  reject((i) => (i.profile.languages = "English"), "invalid_profile", "wrong_type");
+  {
+    // languages is optional: a profile read before languages were evidence still evaluates.
+    const legacy = base();
+    delete legacy.profile.languages;
+    assert.equal(m.evaluateDecision(legacy).ok, true, "a profile without languages is accepted");
+  }
   reject((i) => (i.evidence.evidence[0].sourceExcerpt = "Ten years at the UN"), "invalid_evidence", "excerpt_not_in_source_field");
   reject((i) => (i.evidence.evidence[6].isSubstantiated = true), "invalid_evidence", "substantiation_mismatch");
   // MET backed only by a claim is rejected, so claims can never reach APPLY_NOW through a MET.

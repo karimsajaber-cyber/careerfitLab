@@ -270,7 +270,7 @@ const providerReply = (requirements, extra = {}) => new Response(JSON.stringify(
   assert.deepEqual(outcome.result.requirements[3].qualification, ARABIC_ACCOUNTANT.providerRequirements[3].qualification, "nested qualification is mapped");
   assert.deepEqual(outcome.result.requirements[3].acceptedAlternatives, ARABIC_ACCOUNTANT.providerRequirements[3].acceptedAlternatives, "alternatives are mapped");
   const request = JSON.parse(sent[0].init.body);
-  assert.equal(sent[0].url, "https://api.openai.com/v1/responses");
+  assert.equal(sent[0].url, "https://openrouter.ai/api/v1/responses");
   assert.equal(sent[0].init.headers.Authorization, "Bearer test-key");
   assert.equal(request.store, false);
   assert.equal(request.text.format.strict, true);

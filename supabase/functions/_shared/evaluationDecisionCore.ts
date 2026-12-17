@@ -120,11 +120,13 @@ const prefix = (stage: string, errors: Array<{ path: string; code: string }>): E
 // ---------------------------------------------------------------------------
 const PROFILE_TEXT_KEYS = ["professionalSummary", "experienceSummary", "educationSummary"] as const;
 const PROFILE_LIST_KEYS = ["targetRoles", "skills"] as const;
+/** Optional list keys: absent (a profile read before languages were evidence) means empty. */
+const PROFILE_OPTIONAL_LIST_KEYS = ["languages"] as const;
 
 function validateProfile(value: unknown): { ok: true; value: CandidateProfile } | { ok: false; errors: EvaluationInputError[] } {
   if (!isObject(value)) return { ok: false, errors: [{ path: "profile", code: "not_an_object" }] };
   const errors: EvaluationInputError[] = [];
-  const allowed: readonly string[] = [...PROFILE_TEXT_KEYS, ...PROFILE_LIST_KEYS];
+  const allowed: readonly string[] = [...PROFILE_TEXT_KEYS, ...PROFILE_LIST_KEYS, ...PROFILE_OPTIONAL_LIST_KEYS];
   for (const key of Object.keys(value)) if (!allowed.includes(key)) errors.push({ path: `profile.${key}`, code: "unknown_key" });
   for (const key of PROFILE_TEXT_KEYS) {
     if (typeof value[key] !== "string") errors.push({ path: `profile.${key}`, code: "wrong_type" });
@@ -133,6 +135,10 @@ function validateProfile(value: unknown): { ok: true; value: CandidateProfile } 
     const list = value[key];
     if (!Array.isArray(list) || list.some((item) => typeof item !== "string")) errors.push({ path: `profile.${key}`, code: "wrong_type" });
   }
+  for (const key of PROFILE_OPTIONAL_LIST_KEYS) {
+    const list = value[key];
+    if (list !== undefined && (!Array.isArray(list) || list.some((item) => typeof item !== "string"))) errors.push({ path: `profile.${key}`, code: "wrong_type" });
+  }
   if (errors.length) return { ok: false, errors };
   return {
     ok: true,
@@ -140,6 +146,7 @@ function validateProfile(value: unknown): { ok: true; value: CandidateProfile } 
       professionalSummary: value.professionalSummary as string,
       targetRoles: [...(value.targetRoles as string[])],
       skills: [...(value.skills as string[])],
+      languages: [...((value.languages as string[] | undefined) ?? [])],
       experienceSummary: value.experienceSummary as string,
       educationSummary: value.educationSummary as string,
     },
@@ -312,7 +319,7 @@ export function compensationFor(entry: AssessedRequirement, language: Evaluation
     evidenceIds: proof.map((item) => item.id),
     acceptedAlternativeSnippet: alternative,
     effectiveYears: years,
-    text: compensationText(language, basis, requirement, years, alternative),
+    text: compensationText(language, basis, requirement, years, alternative, match.actualWorkYears),
   };
 }
 
@@ -322,8 +329,24 @@ function compensationText(
   requirement: JobRequirement,
   years: number | null,
   alternative: string | null,
+  actualWorkYears: number | null,
 ): string {
   const req = quote(language, requirement.text);
+  // Work years alone already reach the minimum: the gap is that the work is not
+  // shown to be in the required domain, not the number of years.
+  if (basis === "APPLIED_EXPERIENCE" && requirement.experience && actualWorkYears !== null && actualWorkYears >= requirement.experience.minYears) {
+    const shown = round(actualWorkYears, 1);
+    const min = requirement.experience.minYears;
+    const domain = requirement.experience.domain;
+    if (language === "ar") {
+      return domain
+        ? `سجل عملك يغطي الحد الأدنى من ${min} سنة في ${req} (${shown} سنة)، لكن خبرة العمل لا تذكر ${quote(language, domain)} صراحةً. مشاريعك في ${quote(language, domain)} تدعم ذلك، فوضّحه في طلبك.`
+        : `سجل عملك يغطي الحد الأدنى من ${min} سنة في ${req} (${shown} سنة)، لكن خبرة العمل لا توضّح أنها في هذا المجال. مشاريعك تدعم ذلك، فوضّحه في طلبك.`;
+    }
+    return domain
+      ? `Your work history covers the ${min}-year minimum for ${req} (${shown} years), but the work entry doesn't name ${domain} explicitly. Your ${domain} projects back it up, so say so in your application.`
+      : `Your work history covers the ${min}-year minimum for ${req} (${shown} years), but the work entry doesn't say this work was in this area. Your projects back it up, so say so in your application.`;
+  }
   const yearsPart = years === null || !requirement.experience
     ? ""
     : language === "ar"

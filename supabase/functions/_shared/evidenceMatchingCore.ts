@@ -169,6 +169,7 @@ const NARRATIVE_FIELDS = [
 const LIST_FIELDS = [
   ["target_roles", "targetRoles"],
   ["skills", "skills"],
+  ["languages", "languages"],
 ] as const;
 
 /** Reads the stored (snake_case) career profile; problems go to errors. Also used by the evaluation pipeline. */
@@ -177,7 +178,7 @@ export function readStoredProfile(stored: unknown, errors: InputError[]): Candid
     errors.push({ path: "profile", code: "not_an_object" });
     return null;
   }
-  const profile: CandidateProfile = { professionalSummary: "", targetRoles: [], skills: [], experienceSummary: "", educationSummary: "" };
+  const profile: CandidateProfile = { professionalSummary: "", targetRoles: [], skills: [], languages: [], experienceSummary: "", educationSummary: "" };
   for (const [storedKey, key] of NARRATIVE_FIELDS) {
     const value = stored[storedKey];
     if (value === undefined || value === null) continue;
@@ -225,7 +226,8 @@ export function buildEvidenceMatchingInput(value: {
   }
   if (errors.length || !profile || !description.ok) return { ok: false, reason: "invalid_request", errors };
 
-  if (!EVIDENCE_SOURCE_FIELDS.some((field) => (field === "skills" ? profile.skills.length > 0 : profile[field].length > 0))) {
+  // Listed languages alone are not enough to evaluate a profile.
+  if (!EVIDENCE_SOURCE_FIELDS.some((field) => field !== "languages" && profile[field].length > 0)) {
     return { ok: false, reason: "profile_incomplete", errors: [{ path: "profile", code: "no_evidence_fields" }] };
   }
   if (!requirements.length) return { ok: false, reason: "no_requirements", errors: [{ path: "requirements", code: "empty" }] };
@@ -382,6 +384,7 @@ export async function orchestrateEvidenceMatching(
             profile: {
               professionalSummary: profile.professionalSummary,
               skills: profile.skills,
+              languages: profile.languages,
               experienceSummary: profile.experienceSummary,
               educationSummary: profile.educationSummary,
             },

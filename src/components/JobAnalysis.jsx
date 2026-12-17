@@ -234,6 +234,7 @@ const ACTION_KINDS = {
 const SOURCE_FIELDS = {
   professionalSummary: { en: "Professional summary", ar: "الملخص المهني" },
   skills: { en: "Skills", ar: "المهارات" },
+  languages: { en: "Languages", ar: "اللغات" },
   experienceSummary: { en: "Experience", ar: "الخبرة" },
   educationSummary: { en: "Education", ar: "التعليم" },
 };
