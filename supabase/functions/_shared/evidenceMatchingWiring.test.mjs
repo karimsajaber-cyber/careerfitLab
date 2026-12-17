@@ -109,7 +109,7 @@ for (const scenario of [EN, AR]) {
   assert.equal(extraction.text.format.name, "candidate_evidence");
   assert.equal(matching.text.format.name, "requirement_matches");
   for (const sent of openai.sent) {
-    assert.equal(sent.url, "https://api.openai.com/v1/responses");
+    assert.equal(sent.url, "https://openrouter.ai/api/v1/responses");
     assert.equal(sent.init.headers.Authorization, "Bearer test-key");
     assert.equal(sent.body.store, false);
     assert.equal(sent.body.text.format.strict, true);

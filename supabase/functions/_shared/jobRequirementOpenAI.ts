@@ -20,7 +20,7 @@ import {
 } from "./jobRequirementContract.ts";
 
 export const OPENAI_JOB_PARSER_PROVIDER_ID = "openai_responses";
-const endpoint = "https://api.openai.com/v1/responses";
+const endpoint = "https://openrouter.ai/api/v1/responses";
 const maxOutputTokens = 8_000;
 
 export function jobRequirementInstructions(language: "ar" | "en") {

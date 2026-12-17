@@ -248,7 +248,7 @@ for (const scenario of [EN, AR]) {
   // Three provider calls, in cycle order, all through the real adapters.
   assert.deepEqual(openai.steps(), ["job_requirements", "candidate_evidence", "requirement_matches"]);
   for (const sent of openai.sent) {
-    assert.equal(sent.url, "https://api.openai.com/v1/responses");
+    assert.equal(sent.url, "https://openrouter.ai/api/v1/responses");
     assert.equal(sent.body.store, false);
     assert.ok(sent.init.signal instanceof AbortSignal);
   }

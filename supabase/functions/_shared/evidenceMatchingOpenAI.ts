@@ -21,7 +21,7 @@ import {
 } from "./evidenceMatchingContract.ts";
 
 export const OPENAI_EVIDENCE_PROVIDER_ID = "openai_responses";
-const endpoint = "https://api.openai.com/v1/responses";
+const endpoint = "https://openrouter.ai/api/v1/responses";
 const EXTRACTION_MAX_OUTPUT_TOKENS = 6_000;
 const MATCHING_MAX_OUTPUT_TOKENS = 8_000;
 
