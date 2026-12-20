@@ -285,6 +285,52 @@ const providerReply = (requirements, extra = {}) => new Response(JSON.stringify(
   assert.match(request.instructions, /PROFESSIONAL when the posting asks for professional, paid, or work experience; RELEVANT when it accepts any relevant experience/);
   assert.equal(JSON.parse(request.input).job_posting, ARABIC_ACCOUNTANT.jobDescription);
   assert.ok(sent[0].init.signal instanceof AbortSignal);
+  // OpenRouter: the model id is vendor-prefixed, and prompts never go to an upstream that stores them.
+  assert.equal(request.model, "openai/gpt-5-mini");
+  assert.deepEqual(request.provider, { data_collection: "deny" });
+}
+{
+  // Provider identity: OpenRouter is the only accepted provider id; the old OpenAI-direct id is unconfigured.
+  assert.deepEqual([p.DEFAULT_JOB_PARSE_CONFIGURATION.providerId, p.DEFAULT_JOB_PARSE_CONFIGURATION.providerModel], ["openrouter_responses", "openai/gpt-5-mini"]);
+  assert.equal(p.JOB_PARSER_PROVIDER_ID, "openrouter_responses");
+  const provider = p.createOpenAIJobRequirementProvider("test-key", async () => { throw new Error("must not be called"); });
+  const request = { jobDescription: "x", language: "en", providerModel: "openai/gpt-5-mini" };
+  assert.equal(provider.preflight({ ...request, providerId: "openai_responses" }), "provider_unconfigured");
+  assert.equal(provider.preflight({ ...request, providerId: "openrouter_responses" }), null);
+}
+{
+  // Cost: OpenRouter's usage.cost is the actual charge and is kept next to the token counts.
+  const { repository, calls } = fakeRepository();
+  const provider = p.createOpenAIJobRequirementProvider("test-key", async () =>
+    providerReply(toProviderSnakeCase(ENGLISH_ME_OFFICER.providerRequirements), { usage: { input_tokens: 1200, output_tokens: 800, total_tokens: 2000, cost: 0.0019 } }));
+  assert.equal((await run(body(ENGLISH_ME_OFFICER), repository, provider)).ok, true);
+  assert.deepEqual(calls.complete[0].record.usage, { inputTokens: 1200, outputTokens: 800, totalTokens: 2000, costUsd: 0.0019 });
+}
+for (const [label, extra, codes] of [
+  // A call that was answered and billed, then rejected, keeps its usage on the failed attempt.
+  ["truncated (incomplete)", { status: "incomplete" }, ["provider_incomplete"]],
+  ["output text not JSON", { output: [{ type: "message", content: [{ type: "output_text", text: "Sure!" }] }] }, ["provider_output_not_json"]],
+]) {
+  const { repository, calls } = fakeRepository();
+  const provider = p.createOpenAIJobRequirementProvider("test-key", async () => providerReply([], extra));
+  const outcome = await run(body(ENGLISH_ME_OFFICER), repository, provider);
+  assert.equal(outcome.reason, "malformed_provider_response", label);
+  const { record } = calls.complete[0];
+  assert.deepEqual([record.succeeded, record.validationErrorCodes, record.usage], [false, codes, { inputTokens: 1200, outputTokens: 800, totalTokens: 2000 }], label);
+  assert.deepEqual([record.providerId, record.providerModel], ["openrouter_responses", "openai/gpt-5-mini"], `${label}: the answered call is attributed`);
+}
+{
+  // Contract rejection after a valid answer (hallucinated snippet): billed usage is kept too.
+  const { repository, calls } = fakeRepository();
+  const provider = p.createOpenAIJobRequirementProvider("test-key", async () => providerReply(toProviderSnakeCase([{ ...first, sourceSnippet: "PhD required." }])));
+  assert.equal((await run(body(ENGLISH_ME_OFFICER), repository, provider)).reason, "unverified_source_snippet");
+  assert.equal(calls.complete[0].record.usage.totalTokens, 2000);
+}
+{
+  // Unanswered calls (HTTP error, network error) have no known usage and no model attribution.
+  const { repository, calls } = fakeRepository();
+  await run(body(ENGLISH_ME_OFFICER), repository, p.createOpenAIJobRequirementProvider("test-key", async () => new Response("{}", { status: 500 })));
+  assert.deepEqual([calls.complete[0].record.usage, calls.complete[0].record.providerModel], [null, null]);
 }
 {
   // Strict-schema sanity: every property is required, and enums match the contract.
@@ -409,6 +455,9 @@ for (const [reason, status, error, retryable] of [
   assert.equal(await repo.reserveParse("user-1"), null, "null reservation = quota exhausted");
   await repo.completeParse("attempt-1", { succeeded: false, outcome: "provider_timeout", validationErrorCodes: Array(30).fill("x"), requirementCount: null, jobDescriptionChars: 900, latencyMs: 12, usage: null, providerId: null, providerModel: null });
   assert.equal(rpcCalls[1].args.p_validation_error_codes.length, 20, "codes are capped to the column check");
+  assert.equal("p_provider_cost_usd" in rpcCalls[1].args, false, "no reported cost: the parameter is not sent");
+  await repo.completeParse("attempt-2", { succeeded: true, outcome: "succeeded", validationErrorCodes: [], requirementCount: 3, jobDescriptionChars: 900, latencyMs: 12, usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3, costUsd: 0.0004 }, providerId: "openrouter_responses", providerModel: "openai/gpt-5-mini" });
+  assert.equal(rpcCalls[2].args.p_provider_cost_usd, 0.0004, "the provider-reported cost is recorded");
   const failing = p.createSupabaseJobParseRepository({ async rpc() { return { data: 123, error: null }; } });
   await assert.rejects(failing.reserveParse("user-1"));
 }

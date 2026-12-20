@@ -1,5 +1,8 @@
-// OpenAI Responses adapter for evidence extraction and requirement matching.
-// Provider details live only here; the core re-validates everything returned.
+// Responses API adapter for evidence extraction and requirement matching, served
+// by OpenRouter (provider id "openrouter_responses", model e.g. "openai/gpt-5-mini").
+// The file keeps its *OpenAI name because it speaks the OpenAI Responses wire
+// format, which OpenRouter implements. Provider details live only here; the
+// core re-validates everything returned.
 
 import {
   EvidenceExtractionRequest,
@@ -8,6 +11,7 @@ import {
   EvidenceMatchingFailureReason,
   EvidenceMatchingProvider,
   EvidenceMatchingProviderResponse,
+  EvidenceMatchingUsage,
   EvidenceMatchRequest,
 } from "./evidenceMatchingCore.ts";
 import {
@@ -20,7 +24,7 @@ import {
   REQUIREMENT_STRENGTHS,
 } from "./evidenceMatchingContract.ts";
 
-export const OPENAI_EVIDENCE_PROVIDER_ID = "openai_responses";
+export const EVIDENCE_PROVIDER_ID = "openrouter_responses";
 const endpoint = "https://openrouter.ai/api/v1/responses";
 const EXTRACTION_MAX_OUTPUT_TOKENS = 6_000;
 const MATCHING_MAX_OUTPUT_TOKENS = 8_000;
@@ -159,6 +163,8 @@ export function buildOpenAIExtractionBody(request: EvidenceExtractionRequest) {
     text: { format: { type: "json_schema", name: "candidate_evidence", strict: true, schema: OPENAI_EVIDENCE_SCHEMA } },
     max_output_tokens: EXTRACTION_MAX_OUTPUT_TOKENS,
     store: false,
+    // OpenRouter: route only to upstream providers that do not store or train on prompts.
+    provider: { data_collection: "deny" },
   };
 }
 
@@ -203,6 +209,8 @@ export function buildOpenAIMatchingBody(request: EvidenceMatchRequest) {
     text: { format: { type: "json_schema", name: "requirement_matches", strict: true, schema: OPENAI_MATCH_SCHEMA } },
     max_output_tokens: MATCHING_MAX_OUTPUT_TOKENS,
     store: false,
+    // OpenRouter: route only to upstream providers that do not store or train on prompts.
+    provider: { data_collection: "deny" },
   };
 }
 
@@ -269,14 +277,21 @@ function extractOutputText(body: Record<string, unknown>, malformed: EvidenceMat
   return text;
 }
 
-function extractUsage(body: Record<string, unknown>) {
+/** Token counts, plus OpenRouter's billed usage.cost (USD) when the response carries it. */
+export function extractUsage(body: Record<string, unknown>): Partial<EvidenceMatchingUsage> | null {
   if (!isObject(body.usage)) return null;
   const count = (item: unknown) => (typeof item === "number" && Number.isInteger(item) && item >= 0 ? item : null);
-  return { inputTokens: count(body.usage.input_tokens), outputTokens: count(body.usage.output_tokens), totalTokens: count(body.usage.total_tokens) };
+  const cost = body.usage.cost;
+  return {
+    inputTokens: count(body.usage.input_tokens),
+    outputTokens: count(body.usage.output_tokens),
+    totalTokens: count(body.usage.total_tokens),
+    ...(typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? { costUsd: cost } : {}),
+  };
 }
 
 export function createOpenAIEvidenceMatchingProvider(apiKey: string, fetcher: typeof fetch = fetch): EvidenceMatchingProvider {
-  const unusable = (providerId: string, providerModel: string) => !apiKey || providerId !== OPENAI_EVIDENCE_PROVIDER_ID || !providerModel.trim();
+  const unusable = (providerId: string, providerModel: string) => !apiKey || providerId !== EVIDENCE_PROVIDER_ID || !providerModel.trim();
 
   async function call(
     requestBody: Record<string, unknown>,
@@ -298,16 +313,23 @@ export function createOpenAIEvidenceMatchingProvider(apiKey: string, fetcher: ty
       throw new EvidenceMatchingFailure(malformed, ["provider_body_not_json"]);
     }
     if (!isObject(body)) throw new EvidenceMatchingFailure(malformed, ["provider_body_not_object"]);
-    // A truncated answer is never partially trusted.
-    if (body.status === "incomplete") throw new EvidenceMatchingFailure(malformed, ["provider_incomplete"]);
-    let parsed: unknown;
+    const usage = extractUsage(body);
     try {
-      parsed = JSON.parse(extractOutputText(body, malformed));
+      // A truncated answer is never partially trusted.
+      if (body.status === "incomplete") throw new EvidenceMatchingFailure(malformed, ["provider_incomplete"]);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(extractOutputText(body, malformed));
+      } catch (error) {
+        if (error instanceof EvidenceMatchingFailure) throw error;
+        throw new EvidenceMatchingFailure(malformed, ["provider_output_not_json"]);
+      }
+      return { result: map(parsed), usage };
     } catch (error) {
-      if (error instanceof EvidenceMatchingFailure) throw error;
-      throw new EvidenceMatchingFailure(malformed, ["provider_output_not_json"]);
+      // A failure after the provider answered keeps that answer's (billed) usage.
+      if (error instanceof EvidenceMatchingFailure && error.usage === null) error.usage = usage;
+      throw error;
     }
-    return { result: map(parsed), usage: extractUsage(body) };
   }
 
   return {

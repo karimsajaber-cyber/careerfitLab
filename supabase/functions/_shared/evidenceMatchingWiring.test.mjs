@@ -112,6 +112,8 @@ for (const scenario of [EN, AR]) {
     assert.equal(sent.url, "https://openrouter.ai/api/v1/responses");
     assert.equal(sent.init.headers.Authorization, "Bearer test-key");
     assert.equal(sent.body.store, false);
+    assert.equal(sent.body.model, "openai/gpt-5-mini");
+    assert.deepEqual(sent.body.provider, { data_collection: "deny" }, "OpenRouter routes only to upstreams that do not store prompts");
     assert.equal(sent.body.text.format.strict, true);
     assert.ok(sent.init.signal instanceof AbortSignal);
   }
@@ -235,6 +237,58 @@ for (const scenario of [EN, AR]) {
   const outcome = await m.runEvidenceMatchingForUser("user-1", requestBody(EN), { repository: repo.repository, provider: noKey });
   assert.equal(outcome.reason, "provider_unconfigured");
   assert.equal(repo.calls.reserve.length, 0, "misconfiguration never consumes quota");
+
+  // The old OpenAI-direct provider id is not accepted: only OpenRouter is configured.
+  assert.deepEqual([m.DEFAULT_EVIDENCE_MATCHING_CONFIGURATION.providerId, m.DEFAULT_EVIDENCE_MATCHING_CONFIGURATION.providerModel], ["openrouter_responses", "openai/gpt-5-mini"]);
+  assert.equal(m.EVIDENCE_PROVIDER_ID, "openrouter_responses");
+  const legacy = fakeRepository(EN, { async readConfiguration() { return { ...ON, providerId: "openai_responses" }; } });
+  const legacyRun = await run(EN, { repo: legacy });
+  assert.equal(legacyRun.outcome.reason, "provider_unconfigured");
+  assert.equal(legacyRun.openai.sent.length + legacy.calls.reserve.length, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Usage and cost: every answered (billed) call is recorded, also on failure.
+// ---------------------------------------------------------------------------
+{
+  // Success: both calls' tokens and OpenRouter's reported cost are summed.
+  const withCost = (scenario, payload, cost) => openAIReply(payload, { usage: { input_tokens: 1000, output_tokens: 400, total_tokens: 1400, cost } });
+  const openai = fakeOpenAI(EN, {
+    extraction: () => withCost(EN, providerEvidence(EN.candidate.providerEvidence), 0.001),
+    matching: () => withCost(EN, providerMatches(EN.candidate.providerMatches), 0.0025),
+  });
+  const { outcome, repo } = await run(EN, { openai });
+  assert.equal(outcome.ok, true);
+  assert.deepEqual(repo.calls.complete[0].record.usage, { inputTokens: 2000, outputTokens: 800, totalTokens: 2800, costUsd: 0.0035 });
+}
+for (const [label, matching, reason] of [
+  // The extraction call succeeded (and was billed); matching then fails in different ways.
+  ["matching HTTP 500", async () => new Response("{}", { status: 500 }), "provider_failure", 1400],
+  ["matching truncated", async () => openAIReply({ matches: [] }, { status: "incomplete" }), "malformed_match_response", 2800],
+  ["matching cites unknown evidence (contract rejection)", async () => openAIReply(providerMatches(EN.candidate.providerMatches.map((match, index) => (index === 0 ? { ...match, matchedEvidenceIds: ["ev_999"] } : match)))), "invalid_evidence_reference", 2800],
+].map(([label, matching, reason, tokens]) => [label, matching, { reason, tokens }])) {
+  const { outcome, repo } = await run(EN, { openai: fakeOpenAI(EN, { matching }) });
+  assert.equal(outcome.ok, false, label);
+  assert.equal(outcome.reason, reason.reason, label);
+  const { record } = repo.calls.complete[0];
+  assert.equal(record.succeeded, false, label);
+  assert.equal(record.usage.totalTokens, reason.tokens, `${label}: the billed calls are recorded, not dropped`);
+  assert.equal("costUsd" in record.usage, false, `${label}: no reported cost, so none is invented`);
+}
+{
+  // An actual cost is only reported when every answered call reported one (no understated partial sum).
+  const openai = fakeOpenAI(EN, {
+    extraction: () => openAIReply(providerEvidence(EN.candidate.providerEvidence), { usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15, cost: 0.001 } }),
+  });
+  const { repo } = await run(EN, { openai });
+  assert.deepEqual(repo.calls.complete[0].record.usage, { inputTokens: 1010, outputTokens: 405, totalTokens: 1415 });
+}
+{
+  // An extraction timeout: nothing was answered, so usage is unknown (null), never 0.
+  const hang = () => new Promise((_, reject) => setTimeout(() => reject(new Error("aborted")), 500));
+  const { outcome, repo } = await run(EN, { openai: fakeOpenAI(EN, { extraction: hang }) });
+  assert.equal(outcome.reason, "evidence_timeout");
+  assert.equal(repo.calls.complete[0].record.usage, null);
 }
 
 // ---------------------------------------------------------------------------
@@ -404,9 +458,12 @@ for (const [reason, status, error, retryable] of [
   assert.deepEqual(queries[0], { table: "career_profiles", filters: [["user_id", "user-1"]], columns: "profile_data" }, "profile is scoped to the verified user");
   await assert.rejects(repo.readConfiguration(), "missing configuration row fails");
   assert.equal(await repo.reserveAttempt("user-1"), "attempt-9");
-  await repo.completeAttempt("attempt-9", { succeeded: true, outcome: "succeeded", validationErrorCodes: Array(25).fill("x"), requirementCount: 7, evidenceCount: 10, statusCounts: { MET: 3, PARTIALLY_MET: 2, MISSING: 0, UNKNOWN: 1, NOT_APPLICABLE: 1 }, latencyMs: 40, usage: null, providerId: "openai_responses", providerModel: "gpt-5-mini" });
+  await repo.completeAttempt("attempt-9", { succeeded: true, outcome: "succeeded", validationErrorCodes: Array(25).fill("x"), requirementCount: 7, evidenceCount: 10, statusCounts: { MET: 3, PARTIALLY_MET: 2, MISSING: 0, UNKNOWN: 1, NOT_APPLICABLE: 1 }, latencyMs: 40, usage: null, providerId: "openrouter_responses", providerModel: "openai/gpt-5-mini" });
   const args = rpcCalls[1].args;
   assert.equal(args.p_validation_error_codes.length, 20);
+  assert.equal("p_provider_cost_usd" in args, false, "no reported cost: the parameter is not sent");
+  await repo.completeAttempt("attempt-10", { succeeded: true, outcome: "succeeded", validationErrorCodes: [], requirementCount: 7, evidenceCount: 10, statusCounts: null, latencyMs: 40, usage: { inputTokens: 1, outputTokens: 2, totalTokens: 3, costUsd: 0.0021 }, providerId: "openrouter_responses", providerModel: "openai/gpt-5-mini" });
+  assert.equal(rpcCalls[2].args.p_provider_cost_usd, 0.0021);
   assert.equal(args.p_met_count, 3); assert.equal(args.p_unknown_count, 1);
   const missingProfile = m.createSupabaseEvidenceMatchingRepository({ from: () => ({ select() { return this; }, eq() { return this; }, async maybeSingle() { return { data: null, error: null }; } }) });
   assert.equal(await missingProfile.loadProfile("user-1"), null);

@@ -42,8 +42,8 @@ export const DEFAULT_JOB_PARSE_CONFIGURATION: JobParseConfiguration = {
   mode: "off",
   timeoutMs: 45_000,
   supportOperationTimeoutMs: 1_500,
-  providerId: "openai_responses",
-  providerModel: "gpt-5-mini",
+  providerId: "openrouter_responses",
+  providerModel: "openai/gpt-5-mini",
 };
 
 export type JobParseInput = { jobDescription: string; language: JobParseLanguage };
@@ -54,7 +54,12 @@ export type JobParseInputBuild =
 
 export type JobParseProviderRequest = JobParseInput & { providerId: string; providerModel: string };
 
-export type JobParseUsage = { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null };
+/**
+ * Token counts as the provider reports them. costUsd is the provider-reported
+ * charge for the call (OpenRouter usage.cost), present only when the provider
+ * returns one: it is the ACTUAL cost; token x list price is only an estimate.
+ */
+export type JobParseUsage = { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; costUsd?: number };
 
 export type JobParseProviderResponse = {
   /** Raw provider output, already mapped to contract field names (camelCase). */
@@ -87,7 +92,7 @@ export type JobParseRepository = {
   readConfiguration(): Promise<JobParseConfiguration>;
   /** Returns an attempt id, or null when the user's quota is exhausted. */
   reserveParse(userId: string): Promise<string | null>;
-  /** Failed attempts are released and do not count toward the user's quota. */
+  /** Completes the attempt once. Every attempt, failed ones included, counts toward the quota (quota hardening). */
   completeParse(attemptId: string, record: JobParseAttemptRecord): Promise<void>;
 };
 
@@ -102,6 +107,8 @@ export type JobParseOutcome =
   | { ok: false; reason: JobParseFailureReason; inputErrors?: ContractError[] };
 
 export class JobParseTechnicalFailure extends Error {
+  /** Usage of a provider call that was answered (and billed) but then failed; null when unknown. */
+  usage: Partial<JobParseUsage> | null = null;
   constructor(public readonly reason: JobParseFailureReason, public readonly validationErrorCodes: string[] = []) {
     super(reason);
   }
@@ -171,8 +178,10 @@ function bounded<T>(promise: Promise<T>, timeoutMs: number, reason: JobParseFail
 function safeUsage(value: Partial<JobParseUsage> | null | undefined): JobParseUsage | null {
   if (!value) return null;
   const count = (item: unknown) => (typeof item === "number" && Number.isInteger(item) && item >= 0 ? item : null);
-  const usage = { inputTokens: count(value.inputTokens), outputTokens: count(value.outputTokens), totalTokens: count(value.totalTokens) };
-  return usage.inputTokens === null && usage.outputTokens === null && usage.totalTokens === null ? null : usage;
+  const cost = typeof value.costUsd === "number" && Number.isFinite(value.costUsd) && value.costUsd >= 0 ? value.costUsd : null;
+  const usage: JobParseUsage = { inputTokens: count(value.inputTokens), outputTokens: count(value.outputTokens), totalTokens: count(value.totalTokens) };
+  if (cost !== null) usage.costUsd = cost;
+  return usage.inputTokens === null && usage.outputTokens === null && usage.totalTokens === null && cost === null ? null : usage;
 }
 
 async function callProvider(provider: JobParseProvider, request: JobParseProviderRequest, timeoutMs: number) {
@@ -253,14 +262,17 @@ export async function orchestrateJobRequirementParse(
     return { ok: true, result };
   } catch (error) {
     const failure = error instanceof JobParseTechnicalFailure ? error : new JobParseTechnicalFailure("provider_failure");
+    // A call that was answered but rejected (malformed / invalid output) was still billed: keep its usage.
+    const usage = safeUsage(response?.usage ?? failure.usage);
+    const answered = response !== null || usage !== null;
     await complete({
       succeeded: false,
       outcome: failure.reason,
       validationErrorCodes: failure.validationErrorCodes,
       requirementCount: null,
-      usage: safeUsage(response?.usage),
-      providerId: response ? response.providerId || config.providerId : null,
-      providerModel: response ? response.model || config.providerModel : null,
+      usage,
+      providerId: answered ? response?.providerId || config.providerId : null,
+      providerModel: answered ? response?.model || config.providerModel : null,
     });
     return { ok: false, reason: failure.reason };
   }
