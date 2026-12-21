@@ -39,6 +39,7 @@ import {
   validateJobRequirementParseResult,
 } from "./jobRequirementContract.ts";
 import {
+  APPLIED_YEAR_TIERS,
   CandidateEvidenceItem,
   CandidateProfile,
   computeMatchYears,
@@ -49,6 +50,7 @@ import {
   RequirementMatchItem,
   validateCandidateEvidenceSet,
   validateRequirementMatchSet,
+  WORK_YEAR_TIERS,
 } from "./evidenceMatchingContract.ts";
 import {
   ActionItemKind,
@@ -69,6 +71,7 @@ import {
   EvaluationInputError,
   EvaluationLanguage,
   EvaluationOutcome,
+  ExperienceGapCause,
   ExplainableDecision,
   FitBand,
   FitDimension,
@@ -120,11 +123,13 @@ const prefix = (stage: string, errors: Array<{ path: string; code: string }>): E
 // ---------------------------------------------------------------------------
 const PROFILE_TEXT_KEYS = ["professionalSummary", "experienceSummary", "educationSummary"] as const;
 const PROFILE_LIST_KEYS = ["targetRoles", "skills"] as const;
+/** Optional list keys: absent (a profile read before languages were evidence) means empty. */
+const PROFILE_OPTIONAL_LIST_KEYS = ["languages"] as const;
 
 function validateProfile(value: unknown): { ok: true; value: CandidateProfile } | { ok: false; errors: EvaluationInputError[] } {
   if (!isObject(value)) return { ok: false, errors: [{ path: "profile", code: "not_an_object" }] };
   const errors: EvaluationInputError[] = [];
-  const allowed: readonly string[] = [...PROFILE_TEXT_KEYS, ...PROFILE_LIST_KEYS];
+  const allowed: readonly string[] = [...PROFILE_TEXT_KEYS, ...PROFILE_LIST_KEYS, ...PROFILE_OPTIONAL_LIST_KEYS];
   for (const key of Object.keys(value)) if (!allowed.includes(key)) errors.push({ path: `profile.${key}`, code: "unknown_key" });
   for (const key of PROFILE_TEXT_KEYS) {
     if (typeof value[key] !== "string") errors.push({ path: `profile.${key}`, code: "wrong_type" });
@@ -133,6 +138,10 @@ function validateProfile(value: unknown): { ok: true; value: CandidateProfile } 
     const list = value[key];
     if (!Array.isArray(list) || list.some((item) => typeof item !== "string")) errors.push({ path: `profile.${key}`, code: "wrong_type" });
   }
+  for (const key of PROFILE_OPTIONAL_LIST_KEYS) {
+    const list = value[key];
+    if (list !== undefined && (!Array.isArray(list) || list.some((item) => typeof item !== "string"))) errors.push({ path: `profile.${key}`, code: "wrong_type" });
+  }
   if (errors.length) return { ok: false, errors };
   return {
     ok: true,
@@ -140,6 +149,7 @@ function validateProfile(value: unknown): { ok: true; value: CandidateProfile } 
       professionalSummary: value.professionalSummary as string,
       targetRoles: [...(value.targetRoles as string[])],
       skills: [...(value.skills as string[])],
+      languages: [...((value.languages as string[] | undefined) ?? [])],
       experienceSummary: value.experienceSummary as string,
       educationSummary: value.educationSummary as string,
     },
@@ -312,7 +322,89 @@ export function compensationFor(entry: AssessedRequirement, language: Evaluation
     evidenceIds: proof.map((item) => item.id),
     acceptedAlternativeSnippet: alternative,
     effectiveYears: years,
-    text: compensationText(language, basis, requirement, years, alternative),
+    text: compensationText(language, basis, requirement, years, alternative, experienceGapCause(entry, language)),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Experience gap cause: the underlying reason a years requirement is short,
+// read from the cited evidence only (tier, verified period, verbatim excerpt).
+// ---------------------------------------------------------------------------
+const normalizeForMatch = (text: string) => text.toLocaleLowerCase().replace(/\s+/g, " ").trim();
+
+/** Whether any excerpt names the domain (case- and whitespace-insensitive substring). */
+const namesDomain = (items: readonly CandidateEvidenceItem[], domain: string) => {
+  const needle = normalizeForMatch(domain);
+  return needle.length > 0 && items.some((item) => normalizeForMatch(item.sourceExcerpt).includes(needle));
+};
+
+/**
+ * Cause of a PARTIALLY_MET years requirement, or null when the cited evidence
+ * does not show one (the Cycle 2 gapNote then stands alone). Exported: pure and
+ * re-run by the grounding check.
+ */
+export function experienceGapCause(entry: AssessedRequirement, language: EvaluationLanguage): ExperienceGapCause | null {
+  const { requirement, match, cited } = entry;
+  const experience = requirement.experience;
+  if (!experience || match.status !== "PARTIALLY_MET") return null;
+  const work = cited.filter((item) => WORK_YEAR_TIERS.has(item.tier));
+  const applied = cited.filter((item) => APPLIED_YEAR_TIERS.has(item.tier));
+  const ar = language === "ar";
+  const req = quote(language, requirement.text);
+  const min = experience.minYears;
+  const workYears = round(match.actualWorkYears ?? 0, 1);
+  const ids = (items: readonly CandidateEvidenceItem[]) => items.map((item) => item.id);
+
+  if (!work.length) {
+    if (!applied.length) return null;
+    const appliedYears = round(match.equivalentAppliedYears ?? 0, 1);
+    const yearsNote = appliedYears > 0 ? (ar ? ` (${appliedYears} سنة)` : ` (${appliedYears} years)`) : "";
+    return {
+      code: "APPLIED_ONLY",
+      evidenceIds: ids(applied),
+      text: ar
+        ? `يظهر ${req} في ملفك من خلال المشاريع أو الممارسة التطبيقية فقط${yearsNote}، لا من خلال عمل مدفوع أو رسمي.`
+        : `Your profile shows ${req} only through projects or hands-on practice${yearsNote}, not through paid or formal work.`,
+    };
+  }
+
+  if (workYears < min) {
+    const undated = work.filter((item) => item.period === null);
+    if (undated.length) {
+      const one = undated.length === 1;
+      return {
+        code: "WORK_UNDATED",
+        evidenceIds: ids(undated),
+        text: ar
+          ? `${one ? "خبرة عمل مذكورة" : "خبرات عمل مذكورة"} لـ ${req} بلا تاريخ بداية ونهاية، فلا تُحتسب لها سنوات موثّقة (${workYears} من ${min} سنوات موثّقة). أضف التواريخ إلى ${one ? "هذه الخبرة" : "هذه الخبرات"}.`
+          : `${one ? "A work entry cited for" : "Some work entries cited for"} ${req} ${one ? "has" : "have"} no start and end dates, so ${one ? "it adds" : "they add"} no verified years (${workYears} of the ${min} required years are verified). Add the dates to ${one ? "that entry" : "those entries"}.`,
+      };
+    }
+    return {
+      code: "WORK_TOO_SHORT",
+      evidenceIds: ids(work),
+      text: ar
+        ? `سجل عملك الموثّق بالتواريخ يُظهر ${workYears} من ${min} سنوات يتطلبها ${req}.`
+        : `Your dated work history shows ${workYears} of the ${min} years required by ${req}.`,
+    };
+  }
+
+  // The years are there; what the evidence does not show is the domain.
+  const domain = experience.domain;
+  if (domain !== null && namesDomain(work, domain)) return null;
+  const covers = ar
+    ? `سجل عملك يغطي الحد الأدنى من ${min} سنة في ${req} (${workYears} سنة)`
+    : `Your work history covers the ${min}-year minimum for ${req} (${workYears} years)`;
+  return {
+    code: "WORK_DOMAIN_NOT_NAMED",
+    evidenceIds: ids(work),
+    text: domain !== null
+      ? ar
+        ? `${covers}، لكن خبرة العمل لا تذكر ${quote(language, domain)} صراحةً. اذكر ${quote(language, domain)} في وصف ذلك الدور.`
+        : `${covers}, but the work entry doesn't name ${quote(language, domain)} explicitly. Name ${quote(language, domain)} in that role's description.`
+      : ar
+        ? `${covers}، لكن خبرة العمل لا توضّح أنها في المجال المطلوب. وضّح صلة ذلك الدور به.`
+        : `${covers}, but the work entry doesn't show this work was in the area the posting asks for. Describe how that role relates to it.`,
   };
 }
 
@@ -322,8 +414,21 @@ function compensationText(
   requirement: JobRequirement,
   years: number | null,
   alternative: string | null,
+  cause: ExperienceGapCause | null,
 ): string {
   const req = quote(language, requirement.text);
+  // The cause explains the gap; the compensation adds what the cited projects do about it.
+  if (basis === "APPLIED_EXPERIENCE" && cause) {
+    // The years are covered: the projects support the domain, nothing is "not met" about the years.
+    if (cause.code === "WORK_DOMAIN_NOT_NAMED") {
+      return language === "ar"
+        ? `${cause.text} مشاريعك المذكورة تدعم ذلك، فوضّحه في طلبك.`
+        : `${cause.text} Your cited projects back it up, so say so in your application.`;
+    }
+    return language === "ar"
+      ? `${cause.text} مشاريعك وخبرتك التطبيقية تعوّض جزئياً نقص سنوات الخبرة الرسمية، لكن الشرط نفسه غير مستوفى؛ وضّح ذلك في طلبك.`
+      : `${cause.text} Your applied projects and hands-on experience offset, but do not meet, the formal years required; make that case in your application.`;
+  }
   const yearsPart = years === null || !requirement.experience
     ? ""
     : language === "ar"
@@ -726,6 +831,7 @@ export function buildActionItems(
             ? "PROVE_CLAIM"
             : "CLOSE_GAP";
     const label = STATUS_LABEL[language][isCompensated ? "COMPENSATED" : status];
+    const gapCause = experienceGapCause(entry, language);
     return {
       requirementId: entry.requirement.id,
       status,
@@ -737,31 +843,36 @@ export function buildActionItems(
       compensated: isCompensated,
       gapNote,
       linkedEvidenceIds: [...entry.match.matchedEvidenceIds],
+      ...(gapCause ? { gapCause } : {}),
       text: `${quote(language, entry.requirement.text)} (${label}): ${gapNote}`,
     };
   });
 }
 
-function buildGapAnalysis(all: readonly Assessed[], competitiveness: CompetitivenessDimension): GapAnalysisEntry[] {
+function buildGapAnalysis(all: readonly Assessed[], competitiveness: CompetitivenessDimension, language: EvaluationLanguage): GapAnalysisEntry[] {
   const compensated = new Set(competitiveness.compensations.map((item) => item.requirementId));
-  return all.filter(isGap).map((entry) => ({
-    requirementId: entry.requirement.id,
-    priority: entry.requirement.priority,
-    weight: entry.requirement.weight,
-    status: entry.match.status,
-    gapSeverity: entry.match.gapSeverity,
-    gapResolution: entry.match.gapResolution,
-    requirementSpecificStrength: entry.match.requirementSpecificStrength,
-    postingSnippet: entry.requirement.sourceSnippet,
-    gapNote: entry.match.gapNote,
-    linkedEvidenceIds: [...entry.match.matchedEvidenceIds],
-    minYears: entry.requirement.experience?.minYears ?? null,
-    experienceType: entry.requirement.experience?.experienceType ?? null,
-    actualWorkYears: entry.match.actualWorkYears,
-    equivalentAppliedYears: entry.match.equivalentAppliedYears,
-    fulfilledYears: fulfilledYears(entry),
-    compensated: compensated.has(entry.requirement.id),
-  }));
+  return all.filter(isGap).map((entry) => {
+    const gapCause = experienceGapCause(entry, language);
+    return {
+      requirementId: entry.requirement.id,
+      priority: entry.requirement.priority,
+      weight: entry.requirement.weight,
+      status: entry.match.status,
+      gapSeverity: entry.match.gapSeverity,
+      gapResolution: entry.match.gapResolution,
+      requirementSpecificStrength: entry.match.requirementSpecificStrength,
+      postingSnippet: entry.requirement.sourceSnippet,
+      gapNote: entry.match.gapNote,
+      linkedEvidenceIds: [...entry.match.matchedEvidenceIds],
+      minYears: entry.requirement.experience?.minYears ?? null,
+      experienceType: entry.requirement.experience?.experienceType ?? null,
+      actualWorkYears: entry.match.actualWorkYears,
+      equivalentAppliedYears: entry.match.equivalentAppliedYears,
+      fulfilledYears: fulfilledYears(entry),
+      compensated: compensated.has(entry.requirement.id),
+      ...(gapCause ? { gapCause } : {}),
+    };
+  });
 }
 
 function buildLinkedEvidence(all: readonly Assessed[], evidence: readonly CandidateEvidenceItem[]): LinkedEvidence[] {
@@ -995,6 +1106,22 @@ export function findGroundingViolations(
       violations.push(`gap:${entry.requirementId}:years`);
     }
   }
+  // Gap causes: re-derived from the cited evidence; a cause the evidence does not show is a violation.
+  for (const item of [...result.gapAnalysis, ...result.decision.actionItems]) {
+    const requirement = requirementsById.get(item.requirementId);
+    const match = matchById.get(item.requirementId);
+    if (!requirement || !match) continue;
+    const cited = match.matchedEvidenceIds.flatMap((id) => evidenceById.get(id) ?? []);
+    const expected = experienceGapCause({ requirement, match, cited }, result.language);
+    const actual = item.gapCause ?? null;
+    if (
+      (expected === null) !== (actual === null) ||
+      (expected && actual && (expected.code !== actual.code || expected.text !== actual.text || !sameIds(expected.evidenceIds, actual.evidenceIds))) ||
+      (actual && actual.evidenceIds.some((id) => !cites(item.requirementId, id)))
+    ) {
+      violations.push(`gapCause:${item.requirementId}`);
+    }
+  }
   // Screening never carries a barrier as a knockout check.
   for (const check of result.screeningAssessment.knockoutChecks) {
     if (requirementsById.get(check.requirementId)?.priority === "DISQUALIFIER") violations.push(`screening:${check.requirementId}:barrier`);
@@ -1052,7 +1179,7 @@ export function evaluateDecision(input: EvaluationDecisionInput): EvaluationOutc
     competitiveness,
     readiness,
     screeningAssessment,
-    gapAnalysis: buildGapAnalysis(all, competitiveness),
+    gapAnalysis: buildGapAnalysis(all, competitiveness, language),
     decision: explainable,
     linkedEvidence: buildLinkedEvidence(all, evidence),
   };

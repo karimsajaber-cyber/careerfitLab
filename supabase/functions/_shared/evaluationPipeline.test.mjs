@@ -130,7 +130,8 @@ function createStore({ mode = "on", perUserDailyLimit = 20, globalDailyLimit = n
       const run = runs.get(evaluationId);
       if (!held(run, leaseToken)) return false;
       if (record.status === "succeeded") assert.ok(run.requirementsCheckpoint && run.evidenceCheckpoint, "succeeded run has both checkpoints");
-      if (record.status === "failed" && run.quotaCharged) {
+      // Like complete_job_evaluation (quota hardening): refund only when no AI attempt was made under the charge.
+      if (record.status === "failed" && run.quotaCharged && run.requirementAttempts === 0 && run.evidenceAttempts === 0) {
         usage.set(`user:${run.userId}`, count(`user:${run.userId}`) - 1);
         usage.set("global", count("global") - 1);
         run.quotaCharged = false;
@@ -248,7 +249,7 @@ for (const scenario of [EN, AR]) {
   // Three provider calls, in cycle order, all through the real adapters.
   assert.deepEqual(openai.steps(), ["job_requirements", "candidate_evidence", "requirement_matches"]);
   for (const sent of openai.sent) {
-    assert.equal(sent.url, "https://api.openai.com/v1/responses");
+    assert.equal(sent.url, "https://openrouter.ai/api/v1/responses");
     assert.equal(sent.body.store, false);
     assert.ok(sent.init.signal instanceof AbortSignal);
   }
@@ -292,7 +293,7 @@ for (const scenario of [EN, AR]) {
   for (const secret of ["candidate@example.test", "Test Candidate", "verified-user", "target_roles", "full_name"]) {
     assert.ok(!everythingSent.includes(secret), `provider never receives ${secret}`);
   }
-  assert.deepEqual(Object.keys(JSON.parse(openai.sent[1].body.input).profile).sort(), ["education_summary", "experience_summary", "professional_summary", "skills"]);
+  assert.deepEqual(Object.keys(JSON.parse(openai.sent[1].body.input).profile).sort(), ["education_summary", "experience_summary", "languages", "professional_summary", "skills"]);
   assert.ok(!openai.sent[0].body.input.includes(scenario.candidate.storedProfile.experience_summary), "Cycle 1 never sees the profile");
 
   // Persisted run: one charge, both checkpoints linked to their attempts, usage per step.
@@ -460,7 +461,8 @@ async function assertRejectedEarly(label, scenario, body, { stage = "request", r
 
 // ---------------------------------------------------------------------------
 // 5. Provider failure injection. Retryable failures leave the run resumable
-//    (charge and checkpoints kept); terminal ones release the charge.
+//    (charge and checkpoints kept); terminal ones release the charge only when
+//    no AI attempt was made under it.
 // ---------------------------------------------------------------------------
 const hang = (init) => new Promise((_, reject) => init.signal.addEventListener("abort", () => reject(new Error("aborted"))));
 const proseReply = async () => new Response(JSON.stringify({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: "Sure! Here you go:" }] }] }), { status: 200 });
@@ -497,16 +499,17 @@ for (const [label, scenario, handlers, stage, reason, code, expectedCalls] of [
   assert.equal(mapped.retryable, true, label);
 }
 {
-  // Kill switches and misconfiguration are terminal: the run is released.
-  for (const [label, overrides, stage, steps] of [
-    ["Cycle 1 disabled", { parse: { async readConfiguration() { return { ...m.DEFAULT_JOB_PARSE_CONFIGURATION }; } } }, "requirements", []],
-    ["Cycle 2 disabled", { match: { async readConfiguration() { return { ...m.DEFAULT_EVIDENCE_MATCHING_CONFIGURATION }; } } }, "evidence", ["job_requirements"]],
+  // Kill switches and misconfiguration are terminal. The charge is released only when no
+  // AI attempt was made under it: once Cycle 1 has been paid for, the charge stays.
+  for (const [label, overrides, stage, steps, charged] of [
+    ["Cycle 1 disabled", { parse: { async readConfiguration() { return { ...m.DEFAULT_JOB_PARSE_CONFIGURATION }; } } }, "requirements", [], 0],
+    ["Cycle 2 disabled", { match: { async readConfiguration() { return { ...m.DEFAULT_EVIDENCE_MATCHING_CONFIGURATION }; } } }, "evidence", ["job_requirements"], 1],
   ]) {
     const store = createStore();
     const { outcome, openai } = await run(EN, { store, cycles: cycleRepositories(EN, overrides) });
     assert.deepEqual([outcome.stage, outcome.reason], [stage, "disabled"], label);
     assert.deepEqual(openai.steps(), steps, label);
-    assert.deepEqual([store.only().status, store.count("user:verified-user"), store.count("global")], ["failed", 0, 0], `${label}: released`);
+    assert.deepEqual([store.only().status, store.count("user:verified-user"), store.count("global")], ["failed", charged, charged], `${label}: ${charged ? "kept (AI was paid)" : "released"}`);
   }
   const store = createStore();
   const noFetch = async () => { throw new Error("must not fetch"); };
@@ -589,7 +592,8 @@ for (const [label, scenario, handlers, stage, reason, code, expectedCalls] of [
   }
 }
 {
-  // Per-run AI attempt cap: a step that keeps failing is stopped and released.
+  // Per-run AI attempt cap: a step that keeps failing is stopped. Its AI calls were paid for,
+  // so the charge is kept (refunding it let a failing posting be retried without limit).
   const store = createStore({ maxCycleAttemptsPerRun: 2 });
   const down = () => fakeOpenAI(EN, { candidate_evidence: http(503) });
   for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -601,14 +605,26 @@ for (const [label, scenario, handlers, stage, reason, code, expectedCalls] of [
   assert.deepEqual([outcome.stage, outcome.reason], ["evidence", "cycle_attempts_exhausted"]);
   assert.equal(openai.sent.length, 0, "no third paid call");
   assert.deepEqual(m.jobEvaluationFailureResponse(outcome), { status: 429, error: "job_evaluation_attempts_exhausted", retryable: false });
-  assert.deepEqual([store.only().status, store.count("user:verified-user")], ["failed", 0], "released");
+  assert.deepEqual([store.only().status, store.count("user:verified-user"), store.count("global")], ["failed", 1, 1], "charge kept: AI attempts were made");
   assert.equal(store.attempts.evidence.length, 2);
 
-  // Starting over re-charges once and keeps the Cycle 1 checkpoint (no repeated Cycle 1).
+  // Starting over is a new charge (the failed one is not refunded) and keeps the Cycle 1
+  // checkpoint (no repeated Cycle 1). Each restart costs quota, so retries are bounded.
   const restarted = await run(EN, { store });
   assert.equal(restarted.outcome.ok, true);
   assert.deepEqual(restarted.openai.steps(), ["candidate_evidence", "requirement_matches"]);
-  assert.deepEqual([store.count("user:verified-user"), store.runs.size], [1, 1]);
+  assert.deepEqual([store.count("user:verified-user"), store.runs.size], [2, 1]);
+}
+{
+  // The refund hole is closed: with a 2-run daily limit, a posting that always fails AI
+  // output can be retried only until the quota is used up.
+  const store = createStore({ maxCycleAttemptsPerRun: 1, perUserDailyLimit: 2 });
+  const broken = () => fakeOpenAI(EN, { job_requirements: proseReply });
+  const reasons = [];
+  for (let round = 0; round < 6; round += 1) reasons.push((await run(EN, { store, openai: broken() })).outcome.reason);
+  assert.deepEqual(reasons, ["malformed_provider_response", "cycle_attempts_exhausted", "malformed_provider_response", "cycle_attempts_exhausted", "job_evaluation_quota_exceeded", "job_evaluation_quota_exceeded"].map((reason) => (reason === "job_evaluation_quota_exceeded" ? "quota_exceeded" : reason)));
+  assert.equal(store.attempts.requirements.length, 2, "two paid calls in total, then the quota stops it");
+  assert.equal(store.count("user:verified-user"), 2);
 }
 {
   // Concurrent identical requests: one does the work, the others are told it is in progress.
@@ -980,6 +996,165 @@ const sqlParams = (name) => {
     assert.equal(references.length, 3, `${name}: rollback + revoke + grant`);
     assert.ok(references.every((reference) => reference === signature), `${name}: signature mismatch (${references} vs ${signature})`);
   }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Cost review SQL: complete_job_evaluation changes by exactly one line.
+// ---------------------------------------------------------------------------
+{
+  const costSql = (await readFile(path.resolve("supabase/job_evaluation_cost_review.sql"), "utf8")).replace(/\r\n?/g, "\n");
+  const costCode = costSql.replace(/^\s*--.*$/gm, "");
+  assert.match(costSql, /^-- REVIEW ONLY/);
+  assert.match(costSql, /NEVER run against Production/);
+
+  const fnSource = (text, name) => text.match(new RegExp(`create or replace function public\\.${name}\\([\\s\\S]*?\\n\\$\\$;`))[0];
+  const original = fnSource(sql, "complete_job_evaluation");
+  const updated = fnSource(costSql, "complete_job_evaluation");
+  const costLine = "      estimated_cost_usd = public.job_evaluation_estimated_cost_usd(parse_input_tokens, parse_output_tokens, parse_provider_model, matching_input_tokens, matching_output_tokens, matching_provider_model),";
+  const added = updated.split("\n").filter((line) => !original.split("\n").includes(line));
+  assert.deepEqual(added, ["      -- Tokens were written by the checkpoints; a failed run's spend is costed too.", costLine], "only the cost line (and its comment) is new");
+  assert.equal(updated.split("\n").filter((line) => line !== costLine && !line.startsWith("      -- Tokens were written")).join("\n"), original, "every other line is the phase 3 body, in order");
+
+  // Same signature, same service-role-only grants.
+  const signature = sqlParams("complete_job_evaluation").map(([, type]) => type).join(", ");
+  const references = [...costSql.matchAll(/complete_job_evaluation\(\s*(uuid[^)]*)\)/g)].map((match) => match[1].replace(/\s+/g, " ").trim());
+  assert.deepEqual(references, [signature, signature, signature], "pre-check + revoke + grant use the exact signature");
+  assert.match(costCode, new RegExp(`revoke all on function public\\.complete_job_evaluation\\(${signature.replace(/[[\]()]/g, "\\$&")}\\) from public, anon, authenticated`));
+
+  // Price table and cost function: service-role only, no policies, no client grants.
+  assert.match(costCode, /alter table public\.ai_model_prices enable row level security/);
+  assert.match(costCode, /revoke all on table public\.ai_model_prices from public, anon, authenticated/);
+  assert.match(costCode, /revoke all on function public\.job_evaluation_estimated_cost_usd\(integer, integer, text, integer, integer, text\) from public, anon, authenticated/);
+  assert.doesNotMatch(costCode, /create policy/i);
+  assert.doesNotMatch(costCode, /grant [^;]*to [^;]*(anon|authenticated|public)/i);
+  assert.doesNotMatch(costCode, /ai_usage_logs/, "evaluation cost is not written to the chat usage log");
+  // An unpriced model is null, never 0; no step with tokens is null.
+  assert.equal((costCode.match(/if not found then\s+return null;/g) || []).length, 2);
+  assert.match(costCode, /if v_steps = 0 then\s+return null;/);
+  assert.match(costCode, /\('openai\/gpt-5-mini', 0\.25, 2\.00,/);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Quota hardening SQL: refund only without AI attempts; failed attempts count.
+// ---------------------------------------------------------------------------
+const reviewSql = async (file) => (await readFile(path.resolve("supabase", file), "utf8")).replace(/\r\n?/g, "\n");
+const fnOf = (text, name) => text.match(new RegExp(`create or replace function public\\.${name}\\([\\s\\S]*?\\n\\$\\$;`))[0];
+const changedLines = (before, after) => after.split("\n").filter((line) => !before.split("\n").includes(line));
+const removedLines = (before, after) => before.split("\n").filter((line) => !after.split("\n").includes(line));
+{
+  const quotaSql = await reviewSql("job_evaluation_quota_hardening_review.sql");
+  const quotaCode = quotaSql.replace(/^\s*--.*$/gm, "");
+  const costSql = await reviewSql("job_evaluation_cost_review.sql");
+  assert.match(quotaSql, /^-- REVIEW ONLY/);
+  assert.match(quotaSql, /NEVER run against Production/);
+
+  // complete_job_evaluation: the cost-review body, with only the refund condition changed.
+  const before = fnOf(costSql, "complete_job_evaluation");
+  const after = fnOf(quotaSql, "complete_job_evaluation");
+  const noAttempts = "v_row.requirement_parse_attempt_count = 0 and v_row.evidence_matching_attempt_count = 0";
+  assert.deepEqual(removedLines(before, after), [
+    "  -- Terminal failure: give the charge back (same counters begin_job_evaluation charged).",
+    "  if p_status = 'failed' and v_row.quota_charged then",
+    "      quota_charged = case when p_status = 'failed' then false else quota_charged end,",
+  ]);
+  const added = changedLines(before, after).filter((line) => !line.trim().startsWith("--"));
+  assert.deepEqual(added, [
+    "  if p_status = 'failed' and v_row.quota_charged",
+    `     and ${noAttempts} then`,
+    `      quota_charged = case when p_status = 'failed' and ${noAttempts} then false else quota_charged end,`,
+  ]);
+  const signature = sqlParams("complete_job_evaluation").map(([, type]) => type).join(", ");
+  assert.equal([...quotaCode.matchAll(/complete_job_evaluation\(\s*(uuid[^)]*)\)/g)].filter((match) => match[1].replace(/\s+/g, " ").trim() === signature).length, 2, "revoke + grant on the same signature");
+
+  // Standalone reserves: every attempt counts, and the global cap is checked under a global lock.
+  for (const [name, table, lock] of [
+    ["reserve_job_requirement_parse", "job_requirement_parse_attempts", "job_requirement_parse"],
+    ["reserve_evidence_matching", "evidence_matching_attempts", "evidence_matching"],
+  ]) {
+    const body = fnOf(quotaSql, name);
+    assert.doesNotMatch(body, /a\.status in/, `${name}: failed attempts are no longer free`);
+    assert.equal((body.match(new RegExp(`from public\\.${table} a`, "g")) || []).length, 2, name);
+    assert.match(body, new RegExp(`pg_advisory_xact_lock\\(hashtextextended\\('${lock}:' \\|\\| p_user_id::text, 0\\)\\)`));
+    assert.match(body, new RegExp(`if v_config\\.global_daily_limit is not null then\\s+(--[^\\n]*\\s+)*perform pg_advisory_xact_lock\\(hashtextextended\\('${lock}:global', 0\\)\\)`));
+    assert.match(body, /if auth\.role\(\) <> 'service_role' then/);
+    assert.match(quotaCode, new RegExp(`revoke all on function public\\.${name}\\(uuid\\) from public, anon, authenticated`));
+    assert.match(quotaCode, new RegExp(`grant execute on function public\\.${name}\\(uuid\\) to service_role`));
+  }
+  assert.doesNotMatch(quotaCode, /grant [^;]*to [^;]*(anon|authenticated|public)/i);
+  assert.doesNotMatch(quotaCode, /create policy|alter table/i, "functions only: no schema or policy change");
+}
+
+// ---------------------------------------------------------------------------
+// 13. Cost attribution SQL: attempts linked to runs; actual vs estimated cost.
+// ---------------------------------------------------------------------------
+{
+  const sqlText = await reviewSql("job_evaluation_cost_attribution_review.sql");
+  const code = sqlText.replace(/^\s*--.*$/gm, "");
+  const phase3 = await reviewSql("job_evaluation_phase_3_review.sql");
+  assert.match(sqlText, /^-- REVIEW ONLY/);
+
+  // reserve_job_evaluation_cycle_attempt: the phase 3 body, inserts now carry the run id.
+  const before = fnOf(phase3, "reserve_job_evaluation_cycle_attempt");
+  const after = fnOf(sqlText, "reserve_job_evaluation_cycle_attempt");
+  assert.deepEqual(changedLines(before, after), [
+    "    insert into public.job_requirement_parse_attempts (user_id, job_evaluation_id)",
+    "    values (v_row.user_id, v_row.id)",
+    "    insert into public.evidence_matching_attempts (user_id, job_evaluation_id)",
+    "    values (v_row.user_id, v_row.id)",
+  ]);
+
+  // Attempt completion: old signature dropped, new one with an optional cost; same body otherwise.
+  for (const [name, file, oldSignature] of [
+    ["complete_job_requirement_parse", "job_requirement_parser_phase_1_review.sql", "uuid, boolean, text, text[], integer, integer, integer, integer, integer, integer, text, text"],
+    ["complete_evidence_matching", "evidence_matching_review.sql", "uuid, boolean, text, text[], integer, integer, integer, integer, integer, integer, integer, integer, integer, integer, integer, text, text"],
+  ]) {
+    const original = fnOf(await reviewSql(file), name);
+    const updated = fnOf(sqlText, name);
+    assert.deepEqual(changedLines(original, updated).filter((line) => !line.trim().startsWith("--")), [
+      "  p_provider_model text,",
+      "  p_provider_cost_usd numeric default null",
+      "      provider_cost_usd = p_provider_cost_usd,",
+    ], name);
+    assert.ok(code.indexOf(`drop function public.${name}(${oldSignature});`) < code.indexOf(`create or replace function public.${name}(`), `${name}: old signature dropped first`);
+    const escaped = oldSignature.replace(/[[\]()]/g, "\\$&");
+    assert.match(code, new RegExp(`revoke all on function public\\.${name}\\(\\s*${escaped}, numeric\\s*\\) from public, anon, authenticated`));
+    assert.match(code, new RegExp(`grant execute on function public\\.${name}\\(\\s*${escaped}, numeric\\s*\\) to service_role`));
+  }
+  // The Edge Functions send the parameter under exactly this name.
+  for (const file of ["jobRequirementSupabase.ts", "evidenceMatchingSupabase.ts"]) {
+    assert.match(await readFile(path.resolve("supabase/functions/_shared", file), "utf8"), /p_provider_cost_usd: record\.usage\.costUsd/, file);
+  }
+
+  for (const table of ["job_requirement_parse_attempts", "evidence_matching_attempts"]) {
+    assert.match(code, new RegExp(`alter table public\\.${table}\\s+add column if not exists job_evaluation_id uuid references public\\.job_evaluations\\(id\\) on delete set null,\\s+add column if not exists provider_cost_usd numeric check \\(provider_cost_usd is null or provider_cost_usd >= 0\\);`));
+  }
+  // Reporting views: service-role only, invoker rights, estimate never guessed as 0 for an unpriced model.
+  for (const view of ["ai_attempt_costs", "job_evaluation_costs", "ai_attempt_daily_costs"]) {
+    assert.match(code, new RegExp(`create or replace view public\\.${view}\\s+with \\(security_invoker = true\\)`), view);
+    assert.match(code, new RegExp(`revoke all on table public\\.${view} from public, anon, authenticated;`), view);
+    assert.match(code, new RegExp(`grant select on table public\\.${view} to service_role;`), view);
+  }
+  assert.match(code, /when p\.model is null then null/);
+  assert.match(code, /estimated_cost_usd as estimated_checkpointed_cost_usd/);
+  assert.match(code, /sum\(c\.actual_usd\) as actual_cost_usd/);
+  assert.doesNotMatch(code, /grant [^;]*to [^;]*(anon|authenticated|public)/i);
+  assert.doesNotMatch(code, /create policy/i);
+  assert.match(sqlText, /0\.010184[\s\S]*0\.011613[\s\S]*two separate runs/, "the two cost figures are explained");
+}
+
+// ---------------------------------------------------------------------------
+// 14. OpenRouter provider SQL: configuration rows and defaults match the code.
+// ---------------------------------------------------------------------------
+{
+  const sqlText = await reviewSql("job_evaluation_openrouter_provider_review.sql");
+  const code = sqlText.replace(/^\s*--.*$/gm, "");
+  assert.match(sqlText, /^-- REVIEW ONLY/);
+  for (const table of ["job_requirement_parser_configuration", "evidence_matching_configuration"]) {
+    assert.match(code, new RegExp(`alter table public\\.${table}\\s+alter column provider_id set default '${m.DEFAULT_JOB_PARSE_CONFIGURATION.providerId}',\\s+alter column provider_model set default 'openai/gpt-5-mini';`));
+    assert.match(code, new RegExp(`update public\\.${table}\\s+set provider_id = 'openrouter_responses',\\s+provider_model = 'openai/gpt-5-mini',`));
+  }
+  assert.equal(m.DEFAULT_JOB_PARSE_CONFIGURATION.providerId, m.DEFAULT_EVIDENCE_MATCHING_CONFIGURATION.providerId);
+  assert.doesNotMatch(code, /semantic_validation_configuration/, "semantic validation is out of scope");
 }
 
 await rm(dir, { recursive: true, force: true });

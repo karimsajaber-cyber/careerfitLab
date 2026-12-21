@@ -5911,6 +5911,32 @@ p.notice {
   line-height: 1.6;
 }
 
+.gap-cause {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 8px;
+  margin-block-end: 8px;
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--slate-50);
+  box-shadow: inset 0 0 0 1px var(--border);
+  color: var(--slate-800);
+  font-size: 0.85rem;
+  line-height: 1.6;
+}
+
+.gap-cause b {
+  display: block;
+  color: var(--slate-900);
+  font-size: 0.78rem;
+  font-weight: 700;
+}
+
+.gap-cause__icon {
+  margin-top: 4px;
+  color: var(--indigo);
+}
+
 .next-step__icon {
   margin-top: 4px;
   color: var(--indigo);
