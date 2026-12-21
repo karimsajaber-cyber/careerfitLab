@@ -20,6 +20,10 @@
 // - Quota: charged once per run, atomically, inside PostgreSQL
 //   (begin_application_materials). A charge is given back only when no paid
 //   provider call was made.
+// - Keyword guard: a CV bullet or letter body paragraph may use a posting
+//   keyword only when the evidence it cites uses it, or when it words a
+//   requirement that evidence proves MET. Anything else is
+//   unverified_posting_keyword: rejected under ENFORCED, flagged under SHADOW.
 // - Data minimization: the provider sees requirement texts, coverage, and the
 //   evidence excerpts already in the evaluation. No name, email, phone, user
 //   id, or profile field outside those excerpts.
@@ -201,6 +205,41 @@ export function gapClaimTokens(context: GroundingContext, options: MaterialsOpti
   return tokens;
 }
 
+/**
+ * Distinctive words of the posting's requirements, whatever their coverage:
+ * the keywords a tailored CV is tempted to mirror. Read from each
+ * requirement's concise text (not the verbatim snippet, whose filler words are
+ * not keywords). Generic words and numbers are not keywords. The user's own
+ * company / role names are NOT exempted here: they are user input, so they may
+ * only appear where a sentence is allowed to name them (letter paragraphs).
+ */
+export function postingKeywordTokens(context: GroundingContext): Set<string> {
+  const tokens = new Set<string>();
+  for (const requirement of context.requirements) {
+    for (const token of wordTokens(requirement.text)) {
+      if (/^\d+$/.test(token) || token.length < 3 || GENERIC_WORDS.has(token)) continue;
+      tokens.add(token);
+    }
+  }
+  return tokens;
+}
+
+/**
+ * What a claim may mirror from the posting: the words of the evidence it
+ * cites, plus the posting's own words for a requirement the evaluation
+ * verified as MET by that same evidence. A partial or offset requirement's
+ * wording is never borrowed: that would claim more than the evaluation proved.
+ */
+function mirrorableText(context: GroundingContext, requirementIds: readonly string[], evidenceIds: readonly string[]): string[] {
+  const excerpts = evidenceIds.map((id) => context.evidenceById.get(id)?.sourceExcerpt ?? "");
+  const met = requirementIds
+    .map((id) => context.requirementsById.get(id))
+    .filter((requirement): requirement is GroundedRequirement =>
+      !!requirement && requirement.coverage === "met" && requirement.linkedEvidenceIds.some((id) => evidenceIds.includes(id)))
+    .flatMap((requirement) => [requirement.text, requirement.sourceSnippet]);
+  return [...excerpts, ...met];
+}
+
 function letterShare(text: string) {
   const arabic = (text.match(ARABIC_LETTER) || []).length;
   const latin = (text.match(LATIN_LETTER) || []).length;
@@ -237,6 +276,7 @@ export const AUDIT_VIOLATION_CODES = [
   "duplicate_interview_requirement",
   "missing_interview_coverage",
   "missing_cv_bullets",
+  "unverified_posting_keyword",
   "language_mismatch",
 ] as const;
 export type AuditViolationCode = (typeof AUDIT_VIOLATION_CODES)[number];
@@ -264,6 +304,11 @@ type Segment = {
   numbers: string[];
   /** Claim-bearing: may not use distinctive words of unverified / missing requirements. */
   claim: boolean;
+  /**
+   * CV bullets and letter body paragraphs: the only texts whose posting
+   * keywords this sentence may use (see mirrorableText). Absent: not checked.
+   */
+  keywordSources?: string[];
 };
 
 export function auditApplicationMaterials(
@@ -324,6 +369,7 @@ export function auditApplicationMaterials(
       vocabulary: [excerpt(bullet.evidenceItemId)],
       numbers: yearsOf([bullet.requirementId]),
       claim: true,
+      keywordSources: mirrorableText(context, [bullet.requirementId], [bullet.evidenceItemId]),
     });
   });
   if (!draft.tailoredCvBullets.length && groundableRequirements(context).length) flag("tailoredCvBullets", "missing_cv_bullets");
@@ -355,6 +401,7 @@ export function auditApplicationMaterials(
       vocabulary: [...paragraph.evidenceItemIds.map(excerpt), ...optionVocabulary],
       numbers: yearsOf(paragraph.requirementIds),
       claim: true,
+      keywordSources: [...mirrorableText(context, paragraph.requirementIds, paragraph.evidenceItemIds), ...optionVocabulary],
     });
   });
   // Opening and closing cite nothing: only what the body already grounded, plus the user's own company / role names.
@@ -423,8 +470,10 @@ export function auditApplicationMaterials(
     if (!seen.has(id)) flag("interviewPrep", "missing_interview_coverage", id);
   }
 
-  // 4. Every sentence: language, terms, numbers, and (claim-bearing) gap words.
+  // 4. Every sentence: language, terms, numbers, (claim-bearing) gap words, and
+  //    posting keywords the cited evidence does not back.
   const gapTokens = gapClaimTokens(context, options);
+  const keywordTokens = postingKeywordTokens(context);
   for (const segment of segments) {
     if (!matchesLanguage(segment.text, language)) flag(segment.path, "language_mismatch");
     const vocabulary = normalizeForGrounding(segment.vocabulary.join(" \n "));
@@ -438,6 +487,14 @@ export function auditApplicationMaterials(
     if (segment.claim && gapTokens.size) {
       const hit = wordTokens(segment.text).find((token) => gapTokens.has(token));
       if (hit) flag(segment.path, "gap_requirement_claimed", hit);
+    }
+    if (segment.keywordSources) {
+      // A keyword is verified only when the evidence this sentence cites uses it
+      // (or it words a requirement that evidence proves MET). Gap words are reported above.
+      const backed = new Set(wordTokens(segment.keywordSources.join(" \n ")));
+      for (const token of new Set(wordTokens(segment.text))) {
+        if (keywordTokens.has(token) && !backed.has(token) && !gapTokens.has(token)) flag(segment.path, "unverified_posting_keyword", token);
+      }
     }
   }
 

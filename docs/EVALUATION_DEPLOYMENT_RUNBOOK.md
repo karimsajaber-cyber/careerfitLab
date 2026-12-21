@@ -503,3 +503,12 @@ For a production database where files 1–4 are already applied and the pipeline
 10. **Switch on** (section 7, including the parser and matching `global_daily_limit`), then re-run 3b–3g and the live smoke test (section 8).
 
 Steps 6–10 take a few minutes; requests in that window get 503 `*_disabled` (not retryable, not charged).
+
+### Gap closure, application window, and compensation policy v2 (no SQL)
+
+This change has no SQL and no new secrets. See `docs/EVALUATION_GAP_POLICY.md` for the rules themselves.
+
+- **Deploy** `evaluate-job-fit` (Cycle 3 lives in it) and, if application materials are deployed, `generate-application-materials` (audit v2). `parse-job-requirements` and `match-candidate-evidence` are unchanged.
+- **The policy version is now `evaluation-policy.v2-draft`.** It's part of the run's request key, so after the deploy the same posting is evaluated afresh, and charged once, instead of replaying a v1 run. Stored v1 results stay readable; they just have no `closure` or `applicationWindow`.
+- **`applicationWindowDays` is optional.** Without it the response has the same shape, plus `closure` on each gap and `applicationWindow: { daysRemaining: null, notCloseableInWindowIds: [] }`.
+- **Smoke check (section 8):** run one analysis with a deadline about 30 days away. In `job_evaluations.result`, every `gapAnalysis` entry has a `closure`, and `applicationWindow.daysRemaining` is the number of days you picked.

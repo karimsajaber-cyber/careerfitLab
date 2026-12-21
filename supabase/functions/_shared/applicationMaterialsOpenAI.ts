@@ -24,6 +24,7 @@ export function applicationMaterialsInstructions(language: "ar" | "en") {
     "met = proven; partial = partly proven; offset = not met as written but offset by other cited proof; missing = the candidate lacks it; unverified = the profile does not say.",
     "Every evidence item is a verbatim excerpt of the candidate's own profile, with the requirement ids it is linked to.",
     "Never claim a skill, tool, language, credential, employer, number, duration, or achievement that is not written in the evidence you cite. Never upgrade a coverage.",
+    "Keywords: in a CV bullet or a cover_letter.body paragraph, use a word from a requirement's text only if the evidence you cite uses it, or if that requirement's coverage is met and the evidence you cite is linked to it. Never copy wording from a partial, offset, missing, or unverified requirement to make a sentence match the posting.",
     "",
     `tailored_cv_bullets: up to ${L.cvBulletsMax} bullets. Each builds on exactly one requirement whose coverage is met, partial, or offset, and cites exactly one evidence item that is linked to that requirement and has is_substantiated true.`,
     "coverage: copy the requirement's coverage exactly. A bullet may rephrase and start with an action verb, but every tool, name, and number in it must appear in the cited excerpt. Never write a bullet for a missing or unverified requirement.",

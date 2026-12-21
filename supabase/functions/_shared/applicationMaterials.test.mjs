@@ -309,6 +309,53 @@ assert.equal(
 }
 
 // ---------------------------------------------------------------------------
+// 5b. Evidence-grounded wording: a posting keyword in a CV bullet or a letter
+//     paragraph must be backed by the evidence that sentence cites (or word a
+//     requirement that evidence proves MET). Lowercase keywords included: the
+//     term check above only sees capitalized / technical tokens.
+// ---------------------------------------------------------------------------
+{
+  const keywordHits = (report) => report.violations.filter((v) => v.code === "unverified_posting_keyword").map((v) => `${v.path}:${v.detail}`);
+  // Keywords come from the requirements' own text, not from filler in the verbatim snippets.
+  assert.deepEqual([...m.postingKeywordTokens(CTX_EN)].sort(), ["arabic", "bachelor", "donor", "donor-funded", "english", "gaza", "kobotoolbox", "m&e", "monthly", "odk", "power", "project", "report", "reside", "science", "social", "statistic", "strip"]);
+  for (const [draft, context, language] of [[VALID_EN, CTX_EN, "en"], [VALID_AR, CTX_AR, "ar"]]) {
+    assert.deepEqual(keywordHits(audit(draft, context, language)), [], `${language}: grounded drafts mirror only backed keywords`);
+  }
+
+  // English: req_2 ("3+ years of M&E on donor-funded projects") is only PARTIAL. Its keywords,
+  // inserted into a bullet whose evidence never says them, used to pass the gate.
+  const stuffed = mutate(VALID_EN, (d) => { d.tailoredCvBullets[1].text = "Worked as M&E Assistant on donor-funded projects at a local NGO from March 2022 to February 2024."; });
+  const stuffedReport = audit(stuffed, CTX_EN, "en");
+  assert.deepEqual(keywordHits(stuffedReport), ["tailoredCvBullets[1].text:donor-funded", "tailoredCvBullets[1].text:project"]);
+  assert.deepEqual([...new Set(stuffedReport.violations.map((v) => v.code))], ["unverified_posting_keyword"], "no other check catches lowercase keyword stuffing");
+
+  // Same in a cover-letter body paragraph.
+  const letter = mutate(VALID_EN, (d) => { d.coverLetter.body[0].text = d.coverLetter.body[0].text.replace("at a local NGO", "on donor-funded projects at a local NGO"); });
+  assert.ok(keywordHits(audit(letter, CTX_EN, "en")).includes("coverLetter.body[0].text:donor-funded"));
+
+  // Mirroring is allowed for a requirement the evaluation verified MET with this same evidence:
+  // req_1 (Bachelor's in Statistics, Social Sciences, or related) is met by "BA in Sociology, 2022."
+  const mirrored = mutate(VALID_EN, (d) => { d.tailoredCvBullets[3].text = "Holds a bachelor's degree in Sociology, a social science (2022)."; });
+  assert.deepEqual(audit(mirrored, CTX_EN, "en").violations, []);
+  // ...but not when the same words are attached to evidence that does not prove that requirement.
+  const borrowed = mutate(VALID_EN, (d) => { d.tailoredCvBullets[4].text = "Wrote quarterly donor reports in English, drawing on a social science bachelor's."; });
+  assert.deepEqual(keywordHits(audit(borrowed, CTX_EN, "en")), ["tailoredCvBullets[4].text:social", "tailoredCvBullets[4].text:science", "tailoredCvBullets[4].text:bachelor"]);
+
+  // Arabic: req_3 ("Excel ونظام محاسبي") is only PARTIAL; claiming "an accounting system" on evidence
+  // that names QuickBooks only is an unverified keyword, even with light stemming and diacritics.
+  const arabic = mutate(VALID_AR, (d) => { d.tailoredCvBullets[0].text = "إعداد القيود اليومية والتسويات البنكية الشهرية باستخدام نظام محاسبي."; });
+  assert.deepEqual(keywordHits(audit(arabic, CTX_AR, "ar")), ["tailoredCvBullets[0].text:نظام", "tailoredCvBullets[0].text:محاسبي"]);
+
+  // A user-supplied role title never launders a keyword into a CV bullet; a letter paragraph may name it.
+  const roleOptions = { companyName: null, roleTitle: "Donor-funded Projects Officer" };
+  assert.ok(keywordHits(audit(stuffed, CTX_EN, "en", roleOptions)).includes("tailoredCvBullets[1].text:donor-funded"));
+  assert.deepEqual(keywordHits(audit(letter, CTX_EN, "en", roleOptions)), []);
+
+  // ENFORCED rejects it like any other ungrounded claim; the code is part of the audit contract.
+  assert.ok(m.AUDIT_VIOLATION_CODES.includes("unverified_posting_keyword"));
+}
+
+// ---------------------------------------------------------------------------
 // 6. Interview preparation: gaps only, honest focus, every key gap covered.
 // ---------------------------------------------------------------------------
 {
@@ -646,7 +693,7 @@ const MISSING_CLAIMED_AR = mutate(VALID_AR, (d) => {
   const openai = fakeOpenAI([HALLUCINATED_EN, VALID_EN]);
   const rejected = await run({ store, openai });
   assert.deepEqual([rejected.outcome.ok, rejected.outcome.stage, rejected.outcome.reason], [false, "audit", "audit_rejected"]);
-  assert.deepEqual(rejected.outcome.auditViolationCodes, ["overstated_coverage", "ungrounded_term", "unknown_evidence_id"], "an unknown id also leaves its words ungrounded");
+  assert.deepEqual(rejected.outcome.auditViolationCodes, ["overstated_coverage", "ungrounded_term", "unknown_evidence_id", "unverified_posting_keyword"], "an unknown id also leaves its words and posting keywords ungrounded");
   assert.equal(m.applicationMaterialsFailureResponse(rejected.outcome).status, 502);
   const row = store.all()[0];
   assert.equal(row.status, "failed");
@@ -674,7 +721,8 @@ const MISSING_CLAIMED_AR = mutate(VALID_AR, (d) => {
   assert.equal(shadow.outcome.mode, "shadow");
   assert.equal(shadow.outcome.audit.passed, false);
   assert.equal(shadow.outcome.audit.enforced, false);
-  assert.deepEqual(shadow.outcome.audit.violations.map((violation) => violation.code).sort(), ["overstated_coverage", "ungrounded_term", "ungrounded_term", "unknown_evidence_id"]);
+  assert.deepEqual(shadow.outcome.audit.violations.map((violation) => violation.code).sort(), ["overstated_coverage", "ungrounded_term", "ungrounded_term", "unknown_evidence_id", "unverified_posting_keyword"]);
+  assert.deepEqual(shadow.outcome.audit.violations.find((violation) => violation.code === "unverified_posting_keyword"), { path: "tailoredCvBullets[0].text", code: "unverified_posting_keyword", detail: "kobotoolbox" });
   assert.equal(shadowStore.all()[0].status, "succeeded");
   assert.equal(shadowStore.all()[0].auditPassed, false);
   // Enforcement switched on later: the stored shadow output is re-audited and refused, at no cost.
