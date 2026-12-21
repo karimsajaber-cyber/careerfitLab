@@ -1,12 +1,16 @@
-// OpenAI Responses adapter for the Job Requirement Parser. Provider-specific
-// details live only here; swapping providers means writing another object that
-// satisfies JobParseProvider. The core re-validates everything this returns.
+// Responses API adapter for the Job Requirement Parser, served by OpenRouter
+// (provider id "openrouter_responses", model e.g. "openai/gpt-5-mini"). The file
+// keeps its *OpenAI name because it speaks the OpenAI Responses wire format,
+// which OpenRouter implements. Provider-specific details live only here;
+// swapping providers means writing another object that satisfies
+// JobParseProvider. The core re-validates everything this returns.
 
 import {
   JobParseProvider,
   JobParseProviderRequest,
   JobParseProviderResponse,
   JobParseTechnicalFailure,
+  JobParseUsage,
 } from "./jobRequirementCore.ts";
 import {
   ALTERNATIVE_KINDS,
@@ -19,8 +23,8 @@ import {
   REQUIREMENT_WEIGHT_RANGE,
 } from "./jobRequirementContract.ts";
 
-export const OPENAI_JOB_PARSER_PROVIDER_ID = "openai_responses";
-const endpoint = "https://api.openai.com/v1/responses";
+export const JOB_PARSER_PROVIDER_ID = "openrouter_responses";
+const endpoint = "https://openrouter.ai/api/v1/responses";
 const maxOutputTokens = 8_000;
 
 export function jobRequirementInstructions(language: "ar" | "en") {
@@ -131,6 +135,8 @@ export function buildOpenAIJobRequirementBody(request: JobParseProviderRequest) 
     text: { format: { type: "json_schema", name: "job_requirements", strict: true, schema: OPENAI_JOB_REQUIREMENT_SCHEMA } },
     max_output_tokens: maxOutputTokens,
     store: false,
+    // OpenRouter: route only to upstream providers that do not store or train on prompts.
+    provider: { data_collection: "deny" },
   };
 }
 
@@ -153,10 +159,23 @@ function extractOutputText(body: Record<string, unknown>) {
   return text;
 }
 
-function extractUsage(body: Record<string, unknown>) {
+/** Token counts, plus OpenRouter's billed usage.cost (USD) when the response carries it. */
+export function extractUsage(body: Record<string, unknown>): Partial<JobParseUsage> | null {
   if (!isObject(body.usage)) return null;
   const count = (item: unknown) => (typeof item === "number" && Number.isInteger(item) && item >= 0 ? item : null);
-  return { inputTokens: count(body.usage.input_tokens), outputTokens: count(body.usage.output_tokens), totalTokens: count(body.usage.total_tokens) };
+  const cost = body.usage.cost;
+  return {
+    inputTokens: count(body.usage.input_tokens),
+    outputTokens: count(body.usage.output_tokens),
+    totalTokens: count(body.usage.total_tokens),
+    ...(typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? { costUsd: cost } : {}),
+  };
+}
+
+/** A failure after the provider answered keeps that answer's (billed) usage. */
+function withUsage(error: unknown, usage: Partial<JobParseUsage> | null): unknown {
+  if (error instanceof JobParseTechnicalFailure && error.usage === null) error.usage = usage;
+  return error;
 }
 
 const FIELD_MAP: Record<string, string> = {
@@ -191,7 +210,7 @@ export function mapOpenAIJobRequirementResult(parsed: unknown): unknown {
 
 export function createOpenAIJobRequirementProvider(apiKey: string, fetcher: typeof fetch = fetch): JobParseProvider {
   const unusable = (request: JobParseProviderRequest) =>
-    !apiKey || request.providerId !== OPENAI_JOB_PARSER_PROVIDER_ID || !request.providerModel.trim();
+    !apiKey || request.providerId !== JOB_PARSER_PROVIDER_ID || !request.providerModel.trim();
 
   return {
     preflight(request) {
@@ -216,23 +235,28 @@ export function createOpenAIJobRequirementProvider(apiKey: string, fetcher: type
         throw new JobParseTechnicalFailure("malformed_provider_response", ["provider_body_not_json"]);
       }
       if (!isObject(body)) throw new JobParseTechnicalFailure("malformed_provider_response", ["provider_body_not_object"]);
-      // A truncated answer (e.g. max_output_tokens reached) is never partially trusted.
-      if (body.status === "incomplete") throw new JobParseTechnicalFailure("malformed_provider_response", ["provider_incomplete"]);
-
-      let parsed: unknown;
+      const usage = extractUsage(body);
       try {
-        parsed = JSON.parse(extractOutputText(body));
-      } catch (error) {
-        if (error instanceof JobParseTechnicalFailure) throw error;
-        throw new JobParseTechnicalFailure("malformed_provider_response", ["provider_output_not_json"]);
-      }
+        // A truncated answer (e.g. max_output_tokens reached) is never partially trusted.
+        if (body.status === "incomplete") throw new JobParseTechnicalFailure("malformed_provider_response", ["provider_incomplete"]);
 
-      return {
-        result: mapOpenAIJobRequirementResult(parsed),
-        usage: extractUsage(body),
-        providerId: OPENAI_JOB_PARSER_PROVIDER_ID,
-        model: request.providerModel,
-      };
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(extractOutputText(body));
+        } catch (error) {
+          if (error instanceof JobParseTechnicalFailure) throw error;
+          throw new JobParseTechnicalFailure("malformed_provider_response", ["provider_output_not_json"]);
+        }
+
+        return {
+          result: mapOpenAIJobRequirementResult(parsed),
+          usage,
+          providerId: JOB_PARSER_PROVIDER_ID,
+          model: request.providerModel,
+        };
+      } catch (error) {
+        throw withUsage(error, usage);
+      }
     },
   };
 }

@@ -8,6 +8,10 @@ This runbook activates the job evaluation pipeline in production:
 
 Run the steps in order. Every step ends in a check, so don't skip ahead. The whole procedure takes about 45 minutes. Two people should do it together (Karim + Nesma), because the review SQL files require joint review before they touch production.
 
+**AI provider.** Cycle 1 and Cycle 2 call **OpenRouter's** Responses API (`https://openrouter.ai/api/v1/responses`). The configuration tables must say `provider_id = 'openrouter_responses'` and `provider_model = 'openai/gpt-5-mini'`, and the two API key secrets hold **OpenRouter** keys. Semantic validation and the `careerfit-assistant` chat are separate: they still call OpenAI directly and are not covered here.
+
+**Already running the pipeline?** Don't start at step 1. Follow [Upgrading an existing deployment](#upgrading-an-existing-deployment) at the end.
+
 All three features **ship switched off** (`mode = 'off'`). Until step 7 nothing is billed and no user sees any change, so steps 1–6 can be done ahead of time.
 
 ---
@@ -21,8 +25,9 @@ All three features **ship switched off** (`mode = 'off'`). Until step 7 nothing 
   npm run test:job-parser
   npm run test:evidence-matching
   npm run test:evaluation-decision
-  npm run test:evaluation-pipeline
+  npm run test:evaluation-pipeline   # also pins the review SQL files to their expected bodies
   npm run benchmark:evaluation      # must end with "RESULT: PASS"
+  npm run build
   ```
 - [ ] You know the production project ref, and you will pass it explicitly to every CLI command (`--project-ref`). Never rely on a previously linked project.
   ```bash
@@ -49,7 +54,13 @@ where c.relnamespace = 'public'::regnamespace and c.relkind = 'r'
   and c.relname in (
     'job_requirement_parser_configuration', 'job_requirement_parse_attempts',
     'evidence_matching_configuration', 'evidence_matching_attempts',
-    'job_evaluation_configuration', 'job_evaluation_daily_usage', 'job_evaluations')
+    'job_evaluation_configuration', 'job_evaluation_daily_usage', 'job_evaluations',
+    'ai_model_prices')
+union all
+select 'view', c.relname
+from pg_class c
+where c.relnamespace = 'public'::regnamespace and c.relkind = 'v'
+  and c.relname in ('ai_attempt_costs', 'job_evaluation_costs', 'ai_attempt_daily_costs')
 union all
 select 'function', p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')'
 from pg_proc p
@@ -58,7 +69,8 @@ where p.pronamespace = 'public'::regnamespace
     'reserve_job_requirement_parse', 'complete_job_requirement_parse',
     'reserve_evidence_matching', 'complete_evidence_matching',
     'begin_job_evaluation', 'reserve_job_evaluation_cycle_attempt',
-    'save_job_evaluation_checkpoint', 'complete_job_evaluation');
+    'save_job_evaluation_checkpoint', 'complete_job_evaluation',
+    'job_evaluation_estimated_cost_usd');
 ```
 
 Expected: **0 rows.** If you get any rows, **stop**: compare each live definition with the review file before going further. Get the live definitions with `pg_get_functiondef(oid)` and the table editor.
@@ -76,7 +88,7 @@ select
           where table_schema = 'public' and table_name = 'applicants' and column_name = 'auth_user_id') as applicants_auth_user_id;
 ```
 
-Expected: every column is `true`.
+Expected: every column is `true`. Also check `select current_setting('server_version_num')::int >= 150000;` is `true`: the cost views use `security_invoker`, which needs Postgres 15.
 
 **1c. The test account passes the eligibility gate.** The Edge Functions call this gate `hasAcceptedCareerProfileAccess`.
 
@@ -93,15 +105,19 @@ Expected: at least one row with `status = 'accepted'` and `has_profile = true`.
 
 ---
 
-## 2. Apply the SQL: three files, in this order
+## 2. Apply the SQL: seven files, in this order
 
-Paste each file **whole** into the SQL Editor and run it as one execution. Each file is a single `begin; … commit;` transaction, so an error rolls back that whole file. Don't run part of a file, and don't run the files together.
+Paste each file **whole** into the SQL Editor and run it as one execution. Each file is a single `begin; … commit;` transaction, so an error rolls back that whole file. Don't run part of a file, and don't run the files together. Files 4–7 replace functions that files 1–3 created: each one's header names the exact `pg_get_functiondef` comparison to make first (on a fresh install the live definition is the one you just applied).
 
-| # | File | Creates | Why this position |
+| # | File | Creates / changes | Why this position |
 |---|------|---------|-------------------|
 | 1 | `supabase/job_requirement_parser_phase_1_review.sql` | `job_requirement_parser_configuration`, `job_requirement_parse_attempts`, `reserve_job_requirement_parse(uuid)`, `complete_job_requirement_parse(…12 args)` | Cycle 1 telemetry; file 3 has a foreign key to it |
 | 2 | `supabase/evidence_matching_review.sql` | `evidence_matching_configuration`, `evidence_matching_attempts`, `reserve_evidence_matching(uuid)`, `complete_evidence_matching(…17 args)` | Cycle 2 telemetry; file 3 has a foreign key to it |
 | 3 | `supabase/job_evaluation_phase_3_review.sql` | `job_evaluation_configuration`, `job_evaluation_daily_usage`, `job_evaluations`, `begin_job_evaluation`, `reserve_job_evaluation_cycle_attempt`, `save_job_evaluation_checkpoint`, `complete_job_evaluation`, policy `job_evaluations_select_own` | Depends on 1 and 2 |
+| 4 | `supabase/job_evaluation_cost_review.sql` | `ai_model_prices`, `job_evaluation_estimated_cost_usd(…)`; `complete_job_evaluation` also sets `estimated_cost_usd` | Depends on 3 |
+| 5 | `supabase/job_evaluation_openrouter_provider_review.sql` | Configuration rows and defaults: `provider_id = 'openrouter_responses'`, `provider_model = 'openai/gpt-5-mini'` | The deployed functions accept only this provider id |
+| 6 | `supabase/job_evaluation_cost_attribution_review.sql` | `job_evaluation_id` and `provider_cost_usd` on both attempt tables; `reserve_job_evaluation_cycle_attempt` links attempts to their run; `complete_job_requirement_parse(…13 args)` / `complete_evidence_matching(…18 args)` with optional `p_provider_cost_usd`; views `ai_attempt_costs`, `job_evaluation_costs`, `ai_attempt_daily_costs` | Must be in place **before** the functions are deployed: they send `p_provider_cost_usd` |
+| 7 | `supabase/job_evaluation_quota_hardening_review.sql` | `complete_job_evaluation` refunds a failed run only when it made no AI attempt; standalone `reserve_*` count failed attempts and lock the global cap | Copies file 4's `complete_job_evaluation`, so it comes after 4 |
 
 After each file: "Success. No rows returned". Re-run query 1a: the objects for that file now appear.
 
@@ -111,7 +127,7 @@ After each file: "Success. No rows returned". Re-run query 1a: the objects for t
 
 ## 3. Verify the SQL (read-only)
 
-**3a. RLS is enabled on all 7 tables.**
+**3a. RLS is enabled on all 8 tables.**
 
 ```sql
 select c.relname, c.relrowsecurity as rls_enabled
@@ -120,11 +136,12 @@ where c.relnamespace = 'public'::regnamespace
   and c.relname in (
     'job_requirement_parser_configuration', 'job_requirement_parse_attempts',
     'evidence_matching_configuration', 'evidence_matching_attempts',
-    'job_evaluation_configuration', 'job_evaluation_daily_usage', 'job_evaluations')
+    'job_evaluation_configuration', 'job_evaluation_daily_usage', 'job_evaluations',
+    'ai_model_prices')
 order by 1;
 ```
 
-Expected: 7 rows, all `true`.
+Expected: 8 rows, all `true`.
 
 **3b. There is exactly one policy, and it is read-own only.**
 
@@ -135,7 +152,8 @@ where schemaname = 'public'
   and tablename in (
     'job_requirement_parser_configuration', 'job_requirement_parse_attempts',
     'evidence_matching_configuration', 'evidence_matching_attempts',
-    'job_evaluation_configuration', 'job_evaluation_daily_usage', 'job_evaluations');
+    'job_evaluation_configuration', 'job_evaluation_daily_usage', 'job_evaluations',
+    'ai_model_prices');
 ```
 
 Expected: **1 row**. `job_evaluations | job_evaluations_select_own | SELECT | {authenticated} | ( SELECT auth.uid() AS uid) = user_id`. Any INSERT, UPDATE, DELETE or ALL policy is a failure.
@@ -150,10 +168,11 @@ where table_schema = 'public'
   and table_name in (
     'job_requirement_parser_configuration', 'job_requirement_parse_attempts',
     'evidence_matching_configuration', 'evidence_matching_attempts',
-    'job_evaluation_configuration', 'job_evaluation_daily_usage', 'job_evaluations');
+    'job_evaluation_configuration', 'job_evaluation_daily_usage', 'job_evaluations',
+    'ai_model_prices', 'ai_attempt_costs', 'job_evaluation_costs', 'ai_attempt_daily_costs');
 ```
 
-Expected: **0 rows.** Supabase's default privileges would normally add these; the files revoke them.
+Expected: **0 rows.** Supabase's default privileges would normally add these; the files revoke them. The three cost views hold per-user spend and must stay service-role only.
 
 **3d. `authenticated` can read only the user-facing columns of `job_evaluations`.**
 
@@ -185,19 +204,37 @@ where p.pronamespace = 'public'::regnamespace
 order by 1;
 ```
 
-Expected: 8 rows. On every row `security_definer = true`, `anon = false`, `authenticated = false` and `service_role = true`.
+Expected: 8 rows. On every row `security_definer = true`, `anon = false`, `authenticated = false` and `service_role = true`. Exactly one `complete_job_requirement_parse` and one `complete_evidence_matching` row: the 13- and 18-argument versions (ending in `numeric`). An extra row with the old signature means file 6 did not drop it.
 
-**3f. All three switches are off.**
+Then the cost function, which is a plain (not `SECURITY DEFINER`) service-role function:
 
 ```sql
-select 'parser' as feature, mode, per_user_daily_limit, global_daily_limit from public.job_requirement_parser_configuration
-union all
-select 'matching', mode, per_user_daily_limit, global_daily_limit from public.evidence_matching_configuration
-union all
-select 'evaluation', mode, per_user_daily_limit, global_daily_limit from public.job_evaluation_configuration;
+select has_function_privilege('anon', 'public.job_evaluation_estimated_cost_usd(integer, integer, text, integer, integer, text)', 'execute') as anon,
+       has_function_privilege('authenticated', 'public.job_evaluation_estimated_cost_usd(integer, integer, text, integer, integer, text)', 'execute') as authenticated,
+       public.job_evaluation_estimated_cost_usd(1234, 1142, 'openai/gpt-5-mini', 3348, 3377, 'openai/gpt-5-mini') as sample_cost;
 ```
 
-Expected: 3 rows, all `mode = 'off'`. The default limits are 10 / 10 / 20 per user per day, with no global cap.
+Expected: `false`, `false`, `0.010184`.
+
+**3f. All three switches are off, and the provider is OpenRouter.**
+
+```sql
+select 'parser' as feature, mode, per_user_daily_limit, global_daily_limit, provider_id, provider_model from public.job_requirement_parser_configuration
+union all
+select 'matching', mode, per_user_daily_limit, global_daily_limit, provider_id, provider_model from public.evidence_matching_configuration
+union all
+select 'evaluation', mode, per_user_daily_limit, global_daily_limit, null, null from public.job_evaluation_configuration;
+```
+
+Expected: 3 rows, all `mode = 'off'`. Parser and matching show `openrouter_responses` / `openai/gpt-5-mini`; any other provider id makes both cycles fail with 503 `provider_unconfigured`. The default limits are 10 / 10 / 20 per user per day, with no global cap.
+
+**3g. A price row exists for the configured model.** Without one, `estimated_cost_usd` is `null` (an unknown price is never guessed as 0).
+
+```sql
+select model, input_usd_per_mtok, output_usd_per_mtok, source from public.ai_model_prices where model = 'openai/gpt-5-mini';
+```
+
+Expected: 1 row, `0.25` / `2.00`. Re-check the OpenRouter model page before changing it.
 
 ---
 
@@ -205,12 +242,14 @@ Expected: 3 rows, all `mode = 'off'`. The default limits are 10 / 10 / 20 per us
 
 | Secret | Read by | Format | If missing |
 |--------|---------|--------|------------|
-| `JOB_REQUIREMENT_PARSER_API_KEY` | Cycle 1: `parse-job-requirements`, and `evaluate-job-fit` | OpenAI API key | 503 `*_unavailable` (`provider_unconfigured`), not retryable |
-| `EVIDENCE_MATCHING_API_KEY` | Cycle 2: `match-candidate-evidence`, and `evaluate-job-fit` | OpenAI API key | same as above |
+| `JOB_REQUIREMENT_PARSER_API_KEY` | Cycle 1: `parse-job-requirements`, and `evaluate-job-fit` | OpenRouter API key (`sk-or-v1-…`) | 503 `*_unavailable` (`provider_unconfigured`), not retryable |
+| `EVIDENCE_MATCHING_API_KEY` | Cycle 2: `match-candidate-evidence`, and `evaluate-job-fit` | OpenRouter API key (`sk-or-v1-…`) | same as above |
 | `JOB_EVALUATION_SIGNING_KEY` | `evaluate-job-fit`, to sign replayed Cycle 1 / 2 payloads (HMAC-SHA256) | at least 32 characters, random | 503 `job_evaluation_unavailable` (`signing_unconfigured`). The function fails closed |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | all three | — | Supabase injects these automatically; don't set them |
 
-> **There is no `OPENAI_API_KEY` secret.** No function reads that name. Each cycle reads its own key name, so the cycles can be revoked, rotated and tracked separately. You *may* store the same OpenAI key value under both names; separate keys are preferable.
+> **There is no `OPENAI_API_KEY` secret for these functions.** None of the three reads that name (semantic validation and the chat assistant use their own OpenAI configuration). Each cycle reads its own key name, so the cycles can be revoked, rotated and tracked separately. You *may* store the same OpenRouter key value under both names; separate keys are preferable, and each can carry its own credit limit in the OpenRouter dashboard.
+
+> **OpenRouter account privacy.** The request bodies ask OpenRouter to route only to upstream providers that don't store or train on prompts (`provider: { data_collection: "deny" }`). Also turn off prompt logging and "allow training" providers in the OpenRouter account's privacy settings, so the guarantee doesn't depend on the request flag alone.
 
 **Generate the signing key.** It is 32 random bytes, encoded as 64 hex characters:
 
@@ -224,8 +263,8 @@ node -e "console.log(require('node:crypto').randomBytes(32).toString('hex'))"
 
 ```bash
 # e.g. ~/careerfit-evaluation.secrets  (outside the repo)
-JOB_REQUIREMENT_PARSER_API_KEY=sk-...
-EVIDENCE_MATCHING_API_KEY=sk-...
+JOB_REQUIREMENT_PARSER_API_KEY=sk-or-v1-...
+EVIDENCE_MATCHING_API_KEY=sk-or-v1-...
 JOB_EVALUATION_SIGNING_KEY=<64 hex chars from above>
 ```
 
@@ -292,15 +331,17 @@ After 6.3, **no row** has been written to `job_evaluations` or `job_evaluation_d
 
 ```sql
 begin;
-update public.job_requirement_parser_configuration set mode = 'on', updated_at = now() where singleton;
-update public.evidence_matching_configuration      set mode = 'on', updated_at = now() where singleton;
+update public.job_requirement_parser_configuration set mode = 'on', global_daily_limit = 100, updated_at = now() where singleton;
+update public.evidence_matching_configuration      set mode = 'on', global_daily_limit = 100, updated_at = now() where singleton;
 update public.job_evaluation_configuration         set mode = 'on', global_daily_limit = 25, updated_at = now() where singleton;
 commit;
 ```
 
-Re-run 3f. Expected: all three are `on`, and evaluation has `global_daily_limit = 25`.
+Re-run 3f. Expected: all three are `on`; evaluation has `global_daily_limit = 25`, parser and matching `100`.
 
-> The limits live **only** in these tables and are counted per UTC day. One pipeline run uses one unit of the evaluation quota, whatever happens inside it. The AI attempt rows that a run creates also count toward the rolling 24-hour limits of the standalone Cycle 1 / 2 endpoints.
+> The limits live **only** in these tables. The evaluation limits count **runs** per UTC day; the parser and matching limits count **AI attempts** in a rolling 24 hours, and their global cap also covers the attempts made inside evaluation runs, so set it above `evaluation global_daily_limit × max_cycle_attempts_per_run` (25 × 3 = 75). Without a global cap on parser and matching, an accepted user can call `parse-job-requirements` / `match-candidate-evidence` directly with no platform-wide ceiling.
+>
+> **What a charge covers.** One run uses one unit of the evaluation quota, whatever happens inside it: up to `max_cycle_attempts_per_run` (default 3) AI attempts per step, so up to 6 attempts (9 provider calls, as a Cycle 2 attempt makes two) per counted run. A resumed run is not charged again. A run that fails for good is refunded **only if it made no AI attempt**; once a provider call has been made, the charge stays. Every attempt, failed ones included, counts toward the standalone endpoints' limits.
 
 ---
 
@@ -330,8 +371,24 @@ order by created_at desc limit 4;
 ```
 
 - [ ] The latest `job_evaluations` row has `status = 'succeeded'`, `lease_token` null, `total_tokens > 0`, and both attempt counts equal to `1`.
+- [ ] Cost, estimated vs actual:
+  ```sql
+  select evaluation_id, estimated_checkpointed_cost_usd, estimated_all_attempts_cost_usd, actual_cost_usd,
+         attempt_count, metered_attempt_count, actual_cost_attempt_count, unmetered_attempt_count
+  from public.job_evaluation_costs where user_id = '<TEST_USER_ID>' order by created_at desc limit 1;
+  ```
+  Expected: `estimated_checkpointed_cost_usd` is not null and equals `estimated_all_attempts_cost_usd` (one attempt per step, both succeeded); `attempt_count = 2`, `metered_attempt_count = 2`, `unmetered_attempt_count = 0`. `actual_cost_usd` is OpenRouter's reported charge: if it is `null` (`actual_cost_attempt_count = 0`), the Responses endpoint did not return `usage.cost`, so reconcile with the OpenRouter activity page instead. The two figures should be close; a large gap means the price row is out of date.
 - [ ] `user:<TEST_USER_ID>` and `global` each have `run_count = 1`. Add any runs made earlier today.
 - [ ] There is one `parse` attempt and one `match` attempt, both `status = 'succeeded'` with tokens recorded.
+- [ ] Both attempts carry the run:
+  ```sql
+  (select 'parse' as cycle, job_evaluation_id, provider_id, provider_model, provider_cost_usd
+   from public.job_requirement_parse_attempts where user_id = '<TEST_USER_ID>' order by created_at desc limit 1)
+  union all
+  (select 'match', job_evaluation_id, provider_id, provider_model, provider_cost_usd
+   from public.evidence_matching_attempts where user_id = '<TEST_USER_ID>' order by created_at desc limit 1);
+  ```
+  Expected: `job_evaluation_id` = the run's id, `openrouter_responses`, `openai/gpt-5-mini`.
 
 **8.2 Idempotency: the same request again**
 - [ ] Re-send exactly the same request (same body and same `idempotencyKey`).
@@ -371,6 +428,7 @@ curl -sS -X POST "https://$PROJECT_REF.supabase.co/rest/v1/rpc/begin_job_evaluat
 - [ ] `update public.job_evaluation_configuration set per_user_daily_limit = 0 where singleton;`
 - [ ] Send a request with a fresh key. Expected: `429` `job_evaluation_quota_exceeded`.
 - [ ] Re-send the 8.1 request (its key). Expected: still `200` with `idempotentReplay: true`, because completed runs are never charged again.
+- [ ] A failed run that made AI calls keeps its charge. Not tested live (it needs a failing provider); `npm run test:evaluation-pipeline` covers it ("The refund hole is closed").
 - [ ] Restore the limit: `update public.job_evaluation_configuration set per_user_daily_limit = 20 where singleton;`
 
 **8.8 Standalone endpoints**
@@ -380,6 +438,7 @@ curl -sS -X POST "https://$PROJECT_REF.supabase.co/rest/v1/rpc/begin_job_evaluat
 **8.9 UI**
 - [ ] Signed in as the accepted user, `/job-analysis` runs an analysis end to end in both English and Arabic.
 - [ ] As the non-accepted user, the page shows the access-denied state rather than an error.
+- [ ] Where a years requirement is partly met, the requirement matrix and the action plan show a **"Why it falls short"** line (EN) / **"سبب النقص"** (AR) above the gap note. It names the cause the evidence shows: undated work entry, domain not named on the work entry, too few dated years, or projects only.
 - [ ] The Supabase dashboard → Edge Functions → Logs show no unexpected errors for the three functions. A `evaluate-job-fit unexpected failure` line there is an incident.
 
 ---
@@ -398,7 +457,11 @@ curl -sS -X POST "https://$PROJECT_REF.supabase.co/rest/v1/rpc/begin_job_evaluat
 
   select date_trunc('day', created_at) as day, status, outcome, failed_stage, count(*), sum(total_tokens) as tokens
   from public.job_evaluations group by 1, 2, 3, 4 order by 1 desc, 5 desc;
+
+  -- All AI spend (runs + standalone endpoints), estimated vs actual.
+  select * from public.ai_attempt_daily_costs order by usage_day desc, cycle limit 14;
   ```
+  Watch `unmetered_attempt_count` (calls with no known usage: timeouts, network / HTTP errors). Those may still be billed, so compare `actual_cost_usd` with the OpenRouter dashboard, not only the estimate.
 
 ---
 
@@ -415,4 +478,28 @@ update public.evidence_matching_configuration      set mode = 'off', updated_at 
 
 **Revoke the AI keys.** If a key is compromised, revoke it at the provider, then run `npx supabase secrets unset <NAME> --project-ref "$PROJECT_REF"`. The affected cycle fails closed with 503.
 
-**Full rollback.** This **deletes stored evaluations** and needs a joint decision. Run the `drop` statements from each file's header comment in **reverse order**: phase 3 first, then evidence matching, then the parser. The phase 3 tables have foreign keys to the attempt tables of the other two.
+**Full rollback.** This **deletes stored evaluations** and needs a joint decision. Run the rollback statements from each file's header comment in **reverse order of section 2**: quota hardening (7), cost attribution (6: its attempt columns reference `job_evaluations`, so it must go before phase 3), provider (5), cost (4), then phase 3, evidence matching, and the parser. The phase 3 tables have foreign keys to the attempt tables of the other two.
+
+---
+
+## Upgrading an existing deployment
+
+For a production database where files 1–4 are already applied and the pipeline is live. This brings in the OpenRouter provider id, cost attribution and quota hardening (files 5–7) and the matching Edge Functions. Don't apply anything without the joint review.
+
+1. **Tests pass on the commit you deploy** (section 0, including `npm run build`).
+2. **Compare live definitions** with the files the new SQL copies (each file's header lists the `pg_get_functiondef` queries). Stop on any difference other than whitespace.
+3. **Record the current provider configuration** (needed for rollback):
+   ```sql
+   select 'parser' as cycle, mode, provider_id, provider_model from public.job_requirement_parser_configuration
+   union all
+   select 'matching', mode, provider_id, provider_model from public.evidence_matching_configuration;
+   ```
+4. **Apply `job_evaluation_cost_attribution_review.sql` (6).** Safe while live: the old functions call the attempt RPCs without `p_provider_cost_usd`, which now defaults to null.
+5. **Apply `job_evaluation_quota_hardening_review.sql` (7).** Safe while live: it changes only refund and counting rules.
+6. **Kill switch on** (section 10): set `mode = 'off'` on all three configuration tables. From here the old code (`openai_responses`) and the new code (`openrouter_responses`) disagree, so nothing may run.
+7. **Apply `job_evaluation_openrouter_provider_review.sql` (5).**
+8. **Set the secrets** (section 4) if the two keys aren't OpenRouter keys yet.
+9. **Deploy** `parse-job-requirements`, `match-candidate-evidence` and `evaluate-job-fit` (section 5).
+10. **Switch on** (section 7, including the parser and matching `global_daily_limit`), then re-run 3b–3g and the live smoke test (section 8).
+
+Steps 6–10 take a few minutes; requests in that window get 503 `*_disabled` (not retryable, not charged).

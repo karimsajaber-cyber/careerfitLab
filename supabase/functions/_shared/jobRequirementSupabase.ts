@@ -58,6 +58,8 @@ export function createSupabaseJobParseRepository(client: ServerSupabaseClient): 
         p_total_tokens: record.usage?.totalTokens ?? null,
         p_provider_id: record.providerId,
         p_provider_model: record.providerModel,
+        // Sent only when the provider reported a charge (needs job_evaluation_cost_attribution_review.sql).
+        ...(record.usage?.costUsd !== undefined ? { p_provider_cost_usd: record.usage.costUsd } : {}),
       });
       if (error) throw new Error("job parser attempt completion unavailable");
     },

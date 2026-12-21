@@ -96,6 +96,7 @@ const COPY = {
     noAction: "Nothing to do.",
     offset: "Offset",
     offsetHint: "Not met as written, but compensated by accepted alternatives or transferable evidence.",
+    gapCauseLabel: "Why it falls short",
     claimOnly: "Claim only",
     yearsLine: (work, applied, min) => `Verified ${work} work yrs${applied ? ` + ${applied} applied` : ""} of ${min} required`,
     months: (count) => `${count} mo`,
@@ -163,6 +164,7 @@ const COPY = {
     noAction: "لا شيء مطلوب.",
     offset: "معوَّض",
     offsetHint: "غير مستوفى كما هو مكتوب، لكنه معوَّض ببدائل مقبولة أو أدلة قابلة للنقل.",
+    gapCauseLabel: "سبب النقص",
     claimOnly: "ادعاء فقط",
     yearsLine: (work, applied, min) => `الموثّق ${work} سنة عمل${applied ? ` + ${applied} تطبيقية` : ""} من ${min} مطلوبة`,
     months: (count) => `${count} شهر`,
@@ -234,6 +236,7 @@ const ACTION_KINDS = {
 const SOURCE_FIELDS = {
   professionalSummary: { en: "Professional summary", ar: "الملخص المهني" },
   skills: { en: "Skills", ar: "المهارات" },
+  languages: { en: "Languages", ar: "اللغات" },
   experienceSummary: { en: "Experience", ar: "الخبرة" },
   educationSummary: { en: "Education", ar: "التعليم" },
 };
@@ -637,6 +640,17 @@ function VerdictHero({ evaluation, rows, requirementText, language, copy }) {
   );
 }
 
+/** Server-derived cause of an experience gap (evidence-based), shown above the AI's gap note. */
+function GapCause({ cause, copy }) {
+  if (!cause?.text) return null;
+  return (
+    <p className="gap-cause" dir="auto">
+      <CircleAlert className="gap-cause__icon" size={14} strokeWidth={2.25} aria-hidden="true" />
+      <span><b>{copy.gapCauseLabel}</b>{cause.text}</span>
+    </p>
+  );
+}
+
 function ActionPlan({ actionItems, requirementText, language, copy, onViewRequirement }) {
   return (
     <section className="panel" aria-labelledby="actions-title">
@@ -660,6 +674,7 @@ function ActionPlan({ actionItems, requirementText, language, copy, onViewRequir
                     <span className="action-card__kind"><KindIcon size={14} strokeWidth={2.25} aria-hidden="true" />{kind?.[language] ?? item.kind}</span>
                     <TierBadge priority={item.priority} language={language} />
                   </div>
+                  <GapCause cause={item.gapCause} copy={copy} />
                   <p className="action-card__text">{item.text}</p>
                   <a className="action-card__link" href={`#${rowAnchor(item.requirementId)}`} onClick={(event) => onViewRequirement(event, item.requirementId)}>
                     <span>{requirementText(item.requirementId)}</span>
@@ -735,6 +750,7 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
               const workYears = roundYears(gap?.actualWorkYears ?? match?.actualWorkYears);
               const appliedYears = roundYears(gap?.equivalentAppliedYears ?? match?.equivalentAppliedYears);
               const nextSteps = actions.length > 0 ? actions.map((action) => action.text).filter(Boolean) : match?.gapNote ? [match.gapNote] : [];
+              const gapCause = gap?.gapCause ?? actions.find((action) => action.gapCause)?.gapCause ?? null;
               return (
                 <tr
                   key={requirement.id}
@@ -767,6 +783,7 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
                     )}
                   </td>
                   <td data-label={copy.colAction}>
+                    <GapCause cause={gapCause} copy={copy} />
                     {nextSteps.length > 0 ? (
                       <div className="next-step">
                         {nextSteps.map((text) => (

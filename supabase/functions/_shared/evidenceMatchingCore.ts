@@ -71,8 +71,8 @@ export const DEFAULT_EVIDENCE_MATCHING_CONFIGURATION: EvidenceMatchingConfigurat
   extractionTimeoutMs: 30_000,
   matchingTimeoutMs: 45_000,
   supportOperationTimeoutMs: 1_500,
-  providerId: "openai_responses",
-  providerModel: "gpt-5-mini",
+  providerId: "openrouter_responses",
+  providerModel: "openai/gpt-5-mini",
 };
 
 export type InputError = { path: string; code: string };
@@ -112,7 +112,8 @@ export type EvidenceMatchRequest = {
   providerModel: string;
 };
 
-export type EvidenceMatchingUsage = { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null };
+/** Token counts; costUsd is the provider-reported (actual) charge, present only when the provider returns one. */
+export type EvidenceMatchingUsage = { inputTokens: number | null; outputTokens: number | null; totalTokens: number | null; costUsd?: number };
 export type EvidenceMatchingProviderResponse = { result: unknown; usage?: Partial<EvidenceMatchingUsage> | null };
 
 export type EvidenceMatchingProvider = {
@@ -146,9 +147,18 @@ export type EvidenceMatchingResult = {
 
 export type EvidenceMatchingOutcome =
   | { ok: true; result: EvidenceMatchingResult; usage: { extraction: EvidenceMatchingUsage | null; matching: EvidenceMatchingUsage | null } }
-  | { ok: false; reason: EvidenceMatchingFailureReason; errors?: InputError[]; validationErrorCodes?: string[] };
+  | {
+    ok: false;
+    reason: EvidenceMatchingFailureReason;
+    errors?: InputError[];
+    validationErrorCodes?: string[];
+    /** Usage of the provider calls that were answered (and billed) before the failure. */
+    usage?: EvidenceMatchingUsage | null;
+  };
 
 export class EvidenceMatchingFailure extends Error {
+  /** Usage of a provider call that was answered (and billed) but then failed; null when unknown. */
+  usage: Partial<EvidenceMatchingUsage> | null = null;
   constructor(public readonly reason: EvidenceMatchingFailureReason, public readonly validationErrorCodes: string[] = []) {
     super(reason);
   }
@@ -169,6 +179,7 @@ const NARRATIVE_FIELDS = [
 const LIST_FIELDS = [
   ["target_roles", "targetRoles"],
   ["skills", "skills"],
+  ["languages", "languages"],
 ] as const;
 
 /** Reads the stored (snake_case) career profile; problems go to errors. Also used by the evaluation pipeline. */
@@ -177,7 +188,7 @@ export function readStoredProfile(stored: unknown, errors: InputError[]): Candid
     errors.push({ path: "profile", code: "not_an_object" });
     return null;
   }
-  const profile: CandidateProfile = { professionalSummary: "", targetRoles: [], skills: [], experienceSummary: "", educationSummary: "" };
+  const profile: CandidateProfile = { professionalSummary: "", targetRoles: [], skills: [], languages: [], experienceSummary: "", educationSummary: "" };
   for (const [storedKey, key] of NARRATIVE_FIELDS) {
     const value = stored[storedKey];
     if (value === undefined || value === null) continue;
@@ -225,7 +236,8 @@ export function buildEvidenceMatchingInput(value: {
   }
   if (errors.length || !profile || !description.ok) return { ok: false, reason: "invalid_request", errors };
 
-  if (!EVIDENCE_SOURCE_FIELDS.some((field) => (field === "skills" ? profile.skills.length > 0 : profile[field].length > 0))) {
+  // Listed languages alone are not enough to evaluate a profile.
+  if (!EVIDENCE_SOURCE_FIELDS.some((field) => field !== "languages" && profile[field].length > 0)) {
     return { ok: false, reason: "profile_incomplete", errors: [{ path: "profile", code: "no_evidence_fields" }] };
   }
   if (!requirements.length) return { ok: false, reason: "no_requirements", errors: [{ path: "requirements", code: "empty" }] };
@@ -358,8 +370,10 @@ async function boundedCall<T>(call: (signal: AbortSignal) => Promise<T>, timeout
 function safeUsage(value: Partial<EvidenceMatchingUsage> | null | undefined): EvidenceMatchingUsage | null {
   if (!value) return null;
   const count = (item: unknown) => (typeof item === "number" && Number.isInteger(item) && item >= 0 ? item : null);
-  const usage = { inputTokens: count(value.inputTokens), outputTokens: count(value.outputTokens), totalTokens: count(value.totalTokens) };
-  return usage.inputTokens === null && usage.outputTokens === null && usage.totalTokens === null ? null : usage;
+  const cost = typeof value.costUsd === "number" && Number.isFinite(value.costUsd) && value.costUsd >= 0 ? value.costUsd : null;
+  const usage: EvidenceMatchingUsage = { inputTokens: count(value.inputTokens), outputTokens: count(value.outputTokens), totalTokens: count(value.totalTokens) };
+  if (cost !== null) usage.costUsd = cost;
+  return usage.inputTokens === null && usage.outputTokens === null && usage.totalTokens === null && cost === null ? null : usage;
 }
 
 export async function orchestrateEvidenceMatching(
@@ -373,6 +387,9 @@ export async function orchestrateEvidenceMatching(
   if (preflight) return { ok: false, reason: preflight };
 
   const { profile, requirements, language, asOf } = build.input;
+  // Billed usage so far: if matching fails, the extraction call was still paid for.
+  let extractionUsage: EvidenceMatchingUsage | null = null;
+  let matchingUsage: EvidenceMatchingUsage | null = null;
   try {
     const extraction = await boundedCall(
       (signal) =>
@@ -382,6 +399,7 @@ export async function orchestrateEvidenceMatching(
             profile: {
               professionalSummary: profile.professionalSummary,
               skills: profile.skills,
+              languages: profile.languages,
               experienceSummary: profile.experienceSummary,
               educationSummary: profile.educationSummary,
             },
@@ -393,6 +411,7 @@ export async function orchestrateEvidenceMatching(
       configuration.extractionTimeoutMs,
       "evidence_timeout",
     );
+    extractionUsage = safeUsage(extraction.usage);
     const evidence = normalizeProviderEvidence(extraction.result, profile, asOf);
 
     const matching = await boundedCall(
@@ -414,16 +433,23 @@ export async function orchestrateEvidenceMatching(
       configuration.matchingTimeoutMs,
       "matching_timeout",
     );
+    matchingUsage = safeUsage(matching.usage);
     const matches = normalizeProviderMatches(matching.result, requirements, evidence.evidence);
 
     return {
       ok: true,
       result: { evidence, matches, summary: summarizeMatches(matches.matches, requirements) },
-      usage: { extraction: safeUsage(extraction.usage), matching: safeUsage(matching.usage) },
+      usage: { extraction: extractionUsage, matching: matchingUsage },
     };
   } catch (error) {
     const failure = error instanceof EvidenceMatchingFailure ? error : new EvidenceMatchingFailure("provider_failure");
-    return { ok: false, reason: failure.reason, validationErrorCodes: failure.validationErrorCodes };
+    return {
+      ok: false,
+      reason: failure.reason,
+      validationErrorCodes: failure.validationErrorCodes,
+      // failure.usage is set only when the failing call itself was answered, so nothing is counted twice.
+      usage: addUsage(addUsage(extractionUsage, matchingUsage), safeUsage(failure.usage)),
+    };
   }
 }
 
@@ -453,7 +479,7 @@ export type EvidenceMatchingRepository = {
   loadProfile(userId: string): Promise<unknown | null>;
   /** Attempt id, or null when the user's quota is exhausted. */
   reserveAttempt(userId: string): Promise<string | null>;
-  /** Failed attempts are released and do not count toward the quota. */
+  /** Completes the attempt once. Every attempt, failed ones included, counts toward the quota (quota hardening). */
   completeAttempt(attemptId: string, record: EvidenceMatchingAttemptRecord): Promise<void>;
 };
 
@@ -469,7 +495,10 @@ function addUsage(a: EvidenceMatchingUsage | null, b: EvidenceMatchingUsage | nu
   if (!a) return b;
   if (!b) return a;
   const sum = (x: number | null, y: number | null) => (x === null && y === null ? null : (x ?? 0) + (y ?? 0));
-  return { inputTokens: sum(a.inputTokens, b.inputTokens), outputTokens: sum(a.outputTokens, b.outputTokens), totalTokens: sum(a.totalTokens, b.totalTokens) };
+  const usage: EvidenceMatchingUsage = { inputTokens: sum(a.inputTokens, b.inputTokens), outputTokens: sum(a.outputTokens, b.outputTokens), totalTokens: sum(a.totalTokens, b.totalTokens) };
+  // An actual cost is reported only when every answered call reported one: a partial sum would understate it.
+  if (a.costUsd !== undefined && b.costUsd !== undefined) usage.costUsd = a.costUsd + b.costUsd;
+  return usage;
 }
 
 export async function runEvidenceMatchingForUser(
@@ -538,7 +567,7 @@ export async function runEvidenceMatchingForUser(
         evidenceCount: outcome.ok ? outcome.result.evidence.evidence.length : null,
         statusCounts: outcome.ok ? outcome.result.summary.counts : null,
         latencyMs: Math.max(0, now() - started),
-        usage: outcome.ok ? addUsage(outcome.usage.extraction, outcome.usage.matching) : null,
+        usage: outcome.ok ? addUsage(outcome.usage.extraction, outcome.usage.matching) : outcome.usage ?? null,
         providerId: configuration.providerId,
         providerModel: configuration.providerModel,
       }),

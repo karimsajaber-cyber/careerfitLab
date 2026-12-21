@@ -469,6 +469,101 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.deepEqual(result.readiness.compensatedMandatoryGapIds, ["req_2"]);
   assert.equal(result.gapAnalysis.find((entry) => entry.requirementId === "req_2").fulfilledYears, 1.5833);
   assert.equal(result.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.match(result.competitiveness.compensations[0].text, /تعوّض جزئياً نقص سنوات الخبرة/, "work years below the minimum keep the years wording");
+}
+{
+  // Experience gap causes: the underlying reason a years requirement is short, read from the
+  // cited evidence (tier, verified period, verbatim excerpt) and never from the AI's gapNote.
+  const causeOf = (result, id) => result.gapAnalysis.find((entry) => entry.requirementId === id).gapCause;
+  const actionCauseOf = (result, id) => result.decision.actionItems.find((item) => item.requirementId === id).gapCause;
+
+  // WORK_DOMAIN_NOT_NAMED: the same 19 verified work months (1.5833 years) against a 1-year
+  // minimum. The years are covered, so the cause is the domain missing from the work entry,
+  // and nothing may claim the years are unmet (live E2E: 1.8333 of 1 years read as "not met").
+  const oneYear = { requirementOverrides: { req_2: { experience: { minYears: 1, experienceType: "UNSPECIFIED", domain: "المحاسبة" } } } };
+  const ar = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, oneYear).result;
+  assert.deepEqual(ar.competitiveness.compensations.map((c) => [c.requirementId, c.basis, c.effectiveYears]), [["req_2", "APPLIED_EXPERIENCE", 1.7708]]);
+  assert.deepEqual([causeOf(ar, "req_2").code, causeOf(ar, "req_2").evidenceIds], ["WORK_DOMAIN_NOT_NAMED", ["ev_1"]], "only the cited work entry");
+  assert.deepEqual(actionCauseOf(ar, "req_2"), causeOf(ar, "req_2"), "the action item carries the same cause");
+  assert.match(causeOf(ar, "req_2").text, /يغطي الحد الأدنى من 1 سنة/);
+  assert.match(causeOf(ar, "req_2").text, /\(1\.6 سنة\)/);
+  assert.match(causeOf(ar, "req_2").text, /لا تذكر «المحاسبة» صراحةً/);
+  const arText = ar.competitiveness.compensations[0].text;
+  assert.ok(arText.startsWith(causeOf(ar, "req_2").text), "the compensation explains the cause first");
+  assert.doesNotMatch(arText, /نقص سنوات الخبرة|غير مستوفى/);
+
+  const en = evaluate({ ...ARABIC_ACCOUNTANT, language: "en" }, ARABIC_ACCOUNTANT_CANDIDATE, oneYear).result;
+  assert.equal(causeOf(en, "req_2").code, "WORK_DOMAIN_NOT_NAMED");
+  assert.match(causeOf(en, "req_2").text, /covers the 1-year minimum/);
+  assert.match(causeOf(en, "req_2").text, /\(1\.6 years\)/);
+  assert.match(causeOf(en, "req_2").text, /doesn't name “المحاسبة” explicitly/);
+  assert.doesNotMatch(en.competitiveness.compensations[0].text, /do not meet|credited for compensation/);
+
+  // The domain is always quoted: "Your React applications projects" can never be produced.
+  const react = { requirementOverrides: { req_2: { experience: { minYears: 1, experienceType: "UNSPECIFIED", domain: "React applications" } } } };
+  const reactResult = evaluate({ ...ARABIC_ACCOUNTANT, language: "en" }, ARABIC_ACCOUNTANT_CANDIDATE, react).result;
+  const reactText = reactResult.competitiveness.compensations[0].text;
+  assert.match(reactText, /doesn't name “React applications” explicitly\. Name “React applications” in that role's description\./);
+  assert.doesNotMatch(reactText, /React applications projects/);
+  for (const text of [reactText, causeOf(reactResult, "req_2").text]) assert.doesNotMatch(text, /\b\w+ applications projects\b/);
+
+  // A work excerpt that does name the domain shows no cause: the gapNote stands alone and the
+  // compensation keeps the years wording.
+  const named = { requirementOverrides: { req_2: { experience: { minYears: 1, experienceType: "UNSPECIFIED", domain: "محاسبة" } } } };
+  const namedResult = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, named).result;
+  assert.equal(causeOf(namedResult, "req_2"), undefined);
+  assert.equal("gapCause" in namedResult.decision.actionItems.find((item) => item.requirementId === "req_2"), false, "absent, not null");
+  assert.match(namedResult.competitiveness.compensations[0].text, /تعوّض جزئياً نقص سنوات الخبرة/);
+
+  // No domain named by the posting: generic wording, still no contradiction.
+  const noDomain = { requirementOverrides: { req_2: { experience: { minYears: 1, experienceType: "UNSPECIFIED", domain: null } } } };
+  const generic = evaluate({ ...ARABIC_ACCOUNTANT, language: "en" }, ARABIC_ACCOUNTANT_CANDIDATE, noDomain).result;
+  assert.equal(causeOf(generic, "req_2").code, "WORK_DOMAIN_NOT_NAMED");
+  assert.match(causeOf(generic, "req_2").text, /doesn't show this work was in the area the posting asks for/);
+  assert.doesNotMatch(generic.competitiveness.compensations[0].text, /do not meet/);
+}
+{
+  // WORK_TOO_SHORT: the cited work is dated and its verified years are below the minimum (1.6 of 2).
+  const ar = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE).result;
+  const cause = ar.gapAnalysis.find((entry) => entry.requirementId === "req_2").gapCause;
+  assert.deepEqual([cause.code, cause.evidenceIds], ["WORK_TOO_SHORT", ["ev_1"]]);
+  assert.match(cause.text, /يُظهر 1\.6 من 2 سنوات/);
+  const en = evaluate({ ...ARABIC_ACCOUNTANT, language: "en" }, ARABIC_ACCOUNTANT_CANDIDATE).result;
+  assert.match(en.gapAnalysis.find((entry) => entry.requirementId === "req_2").gapCause.text, /Your dated work history shows 1\.6 of the 2 years required by “/);
+  assert.match(en.competitiveness.compensations[0].text, /offset, but do not meet, the formal years required/);
+}
+{
+  // WORK_UNDATED: a cited work entry states no dates, so it proves 0 years. That is the cause,
+  // even though another (dated) work entry is cited too; only the undated entry is named.
+  const withUndated = { matchOverrides: { req_2: { matchedEvidenceIds: ["ev_1", "ev_2", "ev_3"] } } };
+  for (const language of ["ar", "en"]) {
+    const result = evaluate({ ...ARABIC_ACCOUNTANT, language }, ARABIC_ACCOUNTANT_CANDIDATE, withUndated).result;
+    const cause = result.gapAnalysis.find((entry) => entry.requirementId === "req_2").gapCause;
+    assert.deepEqual([cause.code, cause.evidenceIds], ["WORK_UNDATED", ["ev_2"]], language);
+    assert.match(cause.text, language === "ar" ? /بلا تاريخ بداية ونهاية.*\(1\.6 من 2 سنوات موثّقة\)/ : /has no start and end dates.*\(1\.6 of the 2 required years are verified\)\. Add the dates to that entry\./);
+  }
+}
+{
+  // APPLIED_ONLY: only projects are cited for a professional years requirement.
+  const { result } = evaluate(ENGLISH_FRONTEND_DEVELOPER, ENGLISH_PROJECT_BUILDER_CANDIDATE, YEARS_GAP("UNSPECIFIED"));
+  const cause = result.gapAnalysis.find((entry) => entry.requirementId === "req_1").gapCause;
+  assert.deepEqual([cause.code, cause.evidenceIds], ["APPLIED_ONLY", ["ev_1", "ev_2"]]);
+  assert.match(cause.text, /only through projects or hands-on practice \(2\.5 years\), not through paid or formal work\./);
+  const arResult = evaluate({ ...ENGLISH_FRONTEND_DEVELOPER, language: "ar" }, ENGLISH_PROJECT_BUILDER_CANDIDATE, YEARS_GAP("UNSPECIFIED")).result;
+  assert.match(arResult.gapAnalysis.find((entry) => entry.requirementId === "req_1").gapCause.text, /من خلال المشاريع أو الممارسة التطبيقية فقط \(2\.5 سنة\)/);
+}
+{
+  // Requirements without years, MET, MISSING, and UNKNOWN entries never carry a cause, and a
+  // forged cause is a grounding violation.
+  const input = prepare(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE);
+  const outcome = m.evaluateDecision(input);
+  for (const entry of outcome.result.gapAnalysis.filter((item) => item.requirementId !== "req_2")) assert.equal(entry.gapCause, undefined, entry.requirementId);
+  const forged = clone(outcome.result);
+  forged.gapAnalysis.find((entry) => entry.requirementId === "req_2").gapCause.code = "APPLIED_ONLY";
+  assert.deepEqual(m.findGroundingViolations(forged, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches), ["gapCause:req_2"]);
+  const invented = clone(outcome.result);
+  invented.gapAnalysis.find((entry) => entry.requirementId === "req_4").gapCause = { code: "WORK_TOO_SHORT", evidenceIds: [], text: "x" };
+  assert.deepEqual(m.findGroundingViolations(invented, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches), ["gapCause:req_4"]);
 }
 {
   // Cycle 3 re-verifies the years itself: a payload whose years disagree with the cited
@@ -731,6 +826,13 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   reject((i) => (i.requirementParseResult.contractVersion = "job-requirements.v0"), "invalid_requirements", "wrong_contract_version");
   reject((i) => (i.requirementParseResult.requirements = []), "no_requirements");
   reject((i) => (i.profile.fullName = "Leak"), "invalid_profile", "unknown_key");
+  reject((i) => (i.profile.languages = "English"), "invalid_profile", "wrong_type");
+  {
+    // languages is optional: a profile read before languages were evidence still evaluates.
+    const legacy = base();
+    delete legacy.profile.languages;
+    assert.equal(m.evaluateDecision(legacy).ok, true, "a profile without languages is accepted");
+  }
   reject((i) => (i.evidence.evidence[0].sourceExcerpt = "Ten years at the UN"), "invalid_evidence", "excerpt_not_in_source_field");
   reject((i) => (i.evidence.evidence[6].isSubstantiated = true), "invalid_evidence", "substantiation_mismatch");
   // MET backed only by a claim is rejected, so claims can never reach APPLY_NOW through a MET.

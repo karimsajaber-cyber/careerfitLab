@@ -206,6 +206,26 @@ export type ApplicationFormInput = {
 // ---------------------------------------------------------------------------
 // Gap analysis + linked evidence (reusable by CV tailoring and interview prep)
 // ---------------------------------------------------------------------------
+/**
+ * Why a PARTIALLY_MET years requirement is short, derived only from the cited
+ * evidence (tier, verified period, verbatim excerpt), never from AI text:
+ * WORK_UNDATED          — a cited work entry states no start/end dates, so it proves 0 years;
+ * WORK_DOMAIN_NOT_NAMED — dated work reaches minYears, but no cited work excerpt names the
+ *                         posting's domain (or, with no domain stated, the match is still partial);
+ * WORK_TOO_SHORT        — all cited work is dated and its verified years are below minYears;
+ * APPLIED_ONLY          — only projects / hands-on practice are cited, no paid or formal work.
+ */
+export const EXPERIENCE_GAP_CAUSES = ["WORK_UNDATED", "WORK_DOMAIN_NOT_NAMED", "WORK_TOO_SHORT", "APPLIED_ONLY"] as const;
+export type ExperienceGapCauseCode = (typeof EXPERIENCE_GAP_CAUSES)[number];
+
+export type ExperienceGapCause = {
+  code: ExperienceGapCauseCode;
+  /** The cited evidence the cause is about (a subset of the match's matchedEvidenceIds). */
+  evidenceIds: string[];
+  /** Template text: requirement text, the posting's domain, and server-verified years only. */
+  text: string;
+};
+
 export type GapAnalysisEntry = {
   requirementId: string;
   priority: RequirementPriority;
@@ -229,6 +249,8 @@ export type GapAnalysisEntry = {
   fulfilledYears: number | null;
   /** Offset by compensation: still not met as written. */
   compensated: boolean;
+  /** Present only for a PARTIALLY_MET years requirement whose cause the cited evidence shows. Absent in older results. */
+  gapCause?: ExperienceGapCause;
 };
 
 export type LinkedEvidence = {
@@ -297,6 +319,8 @@ export type DecisionActionItem = {
   gapNote: string;
   /** The match's cited evidence ids. */
   linkedEvidenceIds: string[];
+  /** Same as the gap analysis entry's gapCause. Absent in older results. */
+  gapCause?: ExperienceGapCause;
   text: string;
 };
 
