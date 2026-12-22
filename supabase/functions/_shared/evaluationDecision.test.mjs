@@ -992,7 +992,7 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
 
   // Fresh graduate (no window): every gap is classified, nothing compared to a window.
   const open = evaluate(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE).result;
-  assert.deepEqual(open.applicationWindow, { daysRemaining: null, notCloseableInWindowIds: [] });
+  assert.deepEqual(open.applicationWindow, { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" });
   // Years: graded COMPENSABLE with real proof, so arguable, but only time in a role closes it.
   assert.deepEqual(summary(closureOf(open, "req_2")), ["ARGUABLE", "EXPERIENCE_TIME", false, { min: 730, max: 730 }, "NO_WINDOW"]);
   assert.match(closureOf(open, "req_2").text, /لا يسدّها التعلّم/);
@@ -1006,8 +1006,9 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
 
   // Same profile, 30 days left: the years gap cannot close in time, the others can (tightly).
   const windowed = evaluate(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE, { applicationWindowDays: 30 }).result;
-  assert.equal(windowed.decision.decision, open.decision.decision, "a window never changes the decision code");
-  assert.deepEqual(windowed.applicationWindow, { daysRemaining: 30, notCloseableInWindowIds: ["req_2"] });
+  assert.equal(windowed.decision.decision, open.decision.decision, "already IMPROVE_FIRST: the window adds no new effect");
+  // req_2 is MANDATORY and out of reach, but ARGUABLE (compensable proof): capped, not forced.
+  assert.deepEqual(windowed.applicationWindow, { daysRemaining: 30, notCloseableInWindowIds: ["req_2"], decisiveGapIds: ["req_2"], effect: "CAPPED_AT_CONDITIONS" });
   assert.equal(closureOf(windowed, "req_2").windowFit, "EXCEEDS_WINDOW");
   assert.equal(closureOf(windowed, "req_4").windowFit, "TIGHT");
   assert.equal(closureOf(windowed, "req_5").windowFit, "TIGHT");
@@ -1060,6 +1061,60 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.ok(violationsOf((r) => { r.gapAnalysis.find((e) => e.requirementId === "req_2").closure.windowFit = "WITHIN_WINDOW"; }).includes("closure:req_2"));
   assert.ok(violationsOf((r) => { r.decision.actionItems[0].closure.learnable = true; }).some((v) => v.startsWith("closure:")));
   assert.ok(violationsOf((r) => { r.applicationWindow.notCloseableInWindowIds.push("req_1"); }).includes("applicationWindow:req_1"));
+}
+
+// ===========================================================================
+// Gap-closure feasibility in the decision. Only with a window, only MANDATORY
+// gaps: out of reach + NOT_DEFENSIBLE -> IMPROVE_FIRST; out of reach + ARGUABLE
+// -> at most APPLY_WITH_CONDITIONS. Never DO_NOT_APPLY; no window = unchanged.
+// ===========================================================================
+{
+  // English M&E officer: 2 of 3 required years (MANDATORY, MODERATE, nothing argues for it).
+  const none = evaluate(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE).result;
+  const roomy = evaluate(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, { applicationWindowDays: 365 }).result;
+  const short = evaluate(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, { applicationWindowDays: 30 }).result;
+  assert.equal(none.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.deepEqual([roomy.applicationWindow.effect, roomy.decision.decision], ["NONE", "APPLY_WITH_CONDITIONS"], "the year fits in 365 days: unchanged");
+  assert.deepEqual(short.applicationWindow, { daysRemaining: 30, notCloseableInWindowIds: ["req_2"], decisiveGapIds: ["req_2"], effect: "IMPROVE_FIRST" });
+  assert.equal(short.decision.decision, "IMPROVE_FIRST");
+  assert.match(short.decision.headline, /can't realistically be closed in the 30 days left to apply/);
+  assert.ok(codes(short).includes("NOT_CLOSEABLE_IN_WINDOW"));
+  // Every other dimension is untouched: the window acts on the decision only.
+  for (const key of ["eligibility", "fit", "competitiveness", "readiness", "screeningAssessment"]) assert.deepEqual(short[key], none[key], key);
+
+  // A learnable skill gap (Arabic accountant, accounting system graded MODERATE + BRIDGEABLE: 21–60 days).
+  const skill = { matchOverrides: { req_3: { gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE" } } };
+  const fits = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, { ...skill, applicationWindowDays: 90 }).result;
+  const tooLate = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, { ...skill, applicationWindowDays: 14 }).result;
+  assert.deepEqual([fits.applicationWindow.effect, fits.decision.decision], ["NONE", "APPLY_WITH_CONDITIONS"]);
+  assert.deepEqual([tooLate.applicationWindow.decisiveGapIds, tooLate.applicationWindow.effect, tooLate.decision.decision], [["req_3"], "IMPROVE_FIRST", "IMPROVE_FIRST"]);
+  // The same gap graded TRANSFERABLE with real proof is ARGUABLE: capped, not forced to IMPROVE_FIRST.
+  const arguable = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, { matchOverrides: { req_3: { gapSeverity: "MODERATE" } }, applicationWindowDays: 14 }).result;
+  assert.deepEqual([arguable.applicationWindow.effect, arguable.decision.decision], ["CAPPED_AT_CONDITIONS", "APPLY_WITH_CONDITIONS"]);
+
+  // A PREFERRED gap out of reach is reported but never decisive.
+  const preferred = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, {
+    requirementOverrides: { req_3: { priority: "PREFERRED", weight: 5 } },
+    matchOverrides: { req_3: { gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE" } },
+    applicationWindowDays: 14,
+  }).result;
+  assert.deepEqual([preferred.applicationWindow.notCloseableInWindowIds, preferred.applicationWindow.effect], [["req_3"], "NONE"]);
+
+  // decide(): the cap removes APPLY_NOW; IMPROVE_FIRST wins; a barrier still decides DO_NOT_APPLY first.
+  const strong = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE).result;
+  const ctx = { eligibility: strong.eligibility, competitiveness: strong.competitiveness, readiness: strong.readiness, screening: strong.screeningAssessment };
+  const windowOf = (effect) => ({ daysRemaining: 10, notCloseableInWindowIds: ["req_2"], decisiveGapIds: ["req_2"], effect });
+  assert.equal(m.decide(ctx), "APPLY_NOW");
+  assert.equal(m.decide({ ...ctx, applicationWindow: windowOf("NONE") }), "APPLY_NOW");
+  assert.equal(m.decide({ ...ctx, applicationWindow: windowOf("CAPPED_AT_CONDITIONS") }), "APPLY_WITH_CONDITIONS");
+  assert.equal(m.decide({ ...ctx, applicationWindow: windowOf("IMPROVE_FIRST") }), "IMPROVE_FIRST");
+  assert.equal(m.decide({ ...ctx, eligibility: { ...ctx.eligibility, status: "INELIGIBLE" }, applicationWindow: windowOf("IMPROVE_FIRST") }), "DO_NOT_APPLY");
+
+  // The effect is re-derived by the grounding check: it cannot be softened.
+  const input = prepare(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, { applicationWindowDays: 30 });
+  const forged = clone(m.evaluateDecision(input).result);
+  forged.applicationWindow.effect = "NONE";
+  assert.ok(m.findGroundingViolations(forged, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches).includes("applicationWindow:assessment"));
 }
 
 await rm(dir, { recursive: true, force: true });

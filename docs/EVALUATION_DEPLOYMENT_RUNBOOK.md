@@ -510,5 +510,5 @@ This change has no SQL and no new secrets. See `docs/EVALUATION_GAP_POLICY.md` f
 
 - **Deploy** `evaluate-job-fit` (Cycle 3 lives in it) and, if application materials are deployed, `generate-application-materials` (audit v2). `parse-job-requirements` and `match-candidate-evidence` are unchanged.
 - **The policy version is now `evaluation-policy.v2-draft`.** It's part of the run's request key, so after the deploy the same posting is evaluated afresh, and charged once, instead of replaying a v1 run. Stored v1 results stay readable; they just have no `closure` or `applicationWindow`.
-- **`applicationWindowDays` is optional.** Without it the response has the same shape, plus `closure` on each gap and `applicationWindow: { daysRemaining: null, notCloseableInWindowIds: [] }`.
+- **`applicationWindowDays` is optional.** Without it the response has the same shape, plus `closure` on each gap and `applicationWindow: { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" }`. With it, a MANDATORY gap that can't close in time can lower the decision (see the policy doc).
 - **Smoke check (section 8):** run one analysis with a deadline about 30 days away. In `job_evaluations.result`, every `gapAnalysis` entry has a `closure`, and `applicationWindow.daysRemaining` is the number of days you picked.

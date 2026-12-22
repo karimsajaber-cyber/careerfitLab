@@ -24,6 +24,9 @@
 //   keyword only when the evidence it cites uses it, or when it words a
 //   requirement that evidence proves MET. Anything else is
 //   unverified_posting_keyword: rejected under ENFORCED, flagged under SHADOW.
+// - Meaning guard: the same sentences (and talking points) may not inflate
+//   scope (authority, ownership, seniority, scale), claim an outcome, or
+//   paraphrase beyond what the cited evidence states (claimMeaningIssues).
 // - Data minimization: the provider sees requirement texts, coverage, and the
 //   evidence excerpts already in the evaluation. No name, email, phone, user
 //   id, or profile field outside those excerpts.
@@ -240,6 +243,134 @@ function mirrorableText(context: GroundingContext, requirementIds: readonly stri
   return [...excerpts, ...met];
 }
 
+// ---------------------------------------------------------------------------
+// Claim meaning and scope (deterministic): does the cited evidence support
+// what the sentence MEANS, not only the words it borrows from the posting?
+// ---------------------------------------------------------------------------
+
+/**
+ * Concepts a claim can inflate. A claim may assert one only when its cited
+ * evidence (or a requirement that evidence proves MET) asserts the same one.
+ * Forms are normalized (normalizeForGrounding); Arabic forms may carry a
+ * one- or two-letter clitic (و، ب، ل، ف، ك).
+ */
+const SCOPE_CONCEPTS: Record<string, readonly string[]> = {
+  authority: [
+    "lead", "led", "leading", "leader", "leadership", "head", "headed", "heading", "spearhead", "spearheaded", "direct", "directed",
+    "director", "chair", "chaired", "manage", "managed", "managing", "manager", "management", "oversaw", "oversee", "overseeing",
+    "supervise", "supervised", "supervising", "supervisor", "supervision",
+    "قاد", "قدت", "قياده", "يقود", "ترأس", "ترأست", "رئيس", "مدير", "اداره", "ادار", "ادرت", "اشرف", "اشرفت", "اشراف", "مشرف",
+  ],
+  ownership: ["owned", "ownership", "single-handedly", "solely", "sole", "founded", "founder", "co-founded", "اسست", "مؤسس", "بمفردي", "منفردا"],
+  seniority: ["senior", "principal", "chief", "expert", "veteran", "seasoned", "اول", "خبير"],
+  scale: [
+    "company-wide", "organization-wide", "organisation-wide", "nationwide", "national", "international", "global", "large-scale",
+    "enterprise", "entire", "every", "وطني", "دولي", "عالمي", "كافه", "جميع", "شامل",
+  ],
+};
+
+const OUTCOME_CONCEPT: readonly string[] = [
+  "improve", "improved", "improving", "improvement", "increase", "increased", "increasing", "reduce", "reduced", "reducing", "reduction",
+  "save", "saved", "saving", "boost", "boosted", "grew", "grow", "growth", "optimize", "optimized", "optimise", "optimised", "streamline",
+  "streamlined", "accelerate", "accelerated", "achieve", "achieved", "exceed", "exceeded", "maximize", "maximized", "minimize",
+  "minimized", "transform", "transformed", "drove", "success", "successful", "successfully", "award", "awarded", "efficiency", "revenue", "profit",
+  "حسن", "حسنت", "تحسين", "زياده", "زاد", "زدت", "رفع", "رفعت", "خفض", "خفضت", "تخفيض", "تقليل", "قللت", "وفر", "وفرت", "توفير",
+  "عزز", "عززت", "تعزيز", "نجاح", "ناجح", "بنجاح", "كفاءه", "ارباح", "ايرادات",
+];
+
+/** Words that carry no claim of their own in a CV / letter sentence (normalized form). */
+const CLAIM_FUNCTION_WORDS = new Set([
+  "a", "an", "as", "at", "by", "in", "of", "on", "or", "to", "is", "be", "it", "its", "my", "our", "we", "us", "me", "i", "was", "were",
+  "been", "being", "which", "who", "whom", "where", "when", "while", "their", "them", "they", "then", "there", "such", "via", "per",
+  "about", "over", "after", "before", "during", "through", "across", "under", "between", "local", "new", "well", "help", "helped",
+  "would", "could", "can", "may", "welcome", "chance", "opportunity", "apply", "applying", "contribute", "bring", "believe", "including",
+  "holds", "hold", "holding", "hands-on", "practical",
+  "انا", "كما", "حيث", "التي", "الذي", "ثم", "قد", "كان", "كانت", "لدي", "عند", "خلال", "بعد", "قبل", "حتي", "منذ", "ايضا", "لقد",
+]);
+
+/** Honest rewording: words in one group may stand for each other. */
+const PARAPHRASE_GROUPS: readonly (readonly string[])[] = [
+  ["build", "built", "create", "created", "develop", "developed", "make", "made", "set", "setup", "set-up"],
+  ["write", "wrote", "written", "prepare", "prepared", "draft", "drafted", "author", "authored", "compose", "composed", "produce", "produced"],
+  ["clean", "cleaned", "cleaning", "cleanse", "cleansed", "tidy"],
+  ["track", "tracked", "tracking", "monitor", "monitored", "follow"],
+  ["collect", "collected", "collection", "gather", "gathered"],
+  ["analyse", "analysed", "analyze", "analyzed", "analysis"],
+  ["work", "worked", "serve", "served", "employ", "employed", "role"],
+  ["ba", "bachelor", "degree", "bsc", "bachelors"],
+  ["run", "ran", "conduct", "conducted", "carry", "carried", "perform", "performed"],
+  ["volunteer", "volunteered", "volunteering"],
+  ["form", "questionnaire", "tool"],
+  ["اعددت", "اعداد", "اعد", "جهزت", "تجهيز", "حضرت", "تحضير"],
+  ["عملت", "عمل", "اعمل", "شغلت", "وظيفه"],
+  ["تدربت", "تدريب", "متدرب", "متدربه"],
+];
+
+/** Light English inflection folding for comparison (cleaning / cleaned -> clean). */
+function claimRoot(token: string): string {
+  if (/[؀-ۿ]/.test(token)) return token;
+  for (const suffix of ["ing", "ed", "ion", "er", "s"]) {
+    if (token.endsWith(suffix) && token.length - suffix.length >= 4) return token.slice(0, -suffix.length);
+  }
+  return token;
+}
+
+const hasArabic = (token: string) => /[؀-ۿ]/.test(token);
+/** Same word, allowing an Arabic clitic of up to two letters in front. */
+const sameWord = (token: string, form: string) =>
+  token === form || (hasArabic(form) && token.length > form.length && token.length - form.length <= 2 && token.endsWith(form));
+
+function rawWords(text: string): string[] {
+  return (normalizeForGrounding(text).match(TOKEN) || []).map(trimToken).filter(Boolean);
+}
+
+export type ClaimMeaningIssue = { code: "inflated_scope" | "unsupported_outcome" | "unsupported_paraphrase"; detail: string };
+
+/**
+ * Whether a claim's meaning and scope stay within its sources (the cited
+ * excerpts, plus wording of a requirement those excerpts prove MET):
+ * - inflated_scope: authority / ownership / seniority / scale the sources lack;
+ * - unsupported_outcome: an impact or result the sources do not state;
+ * - unsupported_paraphrase: at least two content words, and at least a third
+ *   of the claim's content, have no counterpart in the sources (same word,
+ *   same root, or the same paraphrase group).
+ * Deterministic and conservative: honest rewording passes; meaning that the
+ * evidence does not carry is reported.
+ */
+export function claimMeaningIssues(text: string, sources: readonly string[], allowed: readonly string[] = []): ClaimMeaningIssue[] {
+  const claim = rawWords(text);
+  const source = rawWords(sources.join(" \n "));
+  const issues: ClaimMeaningIssue[] = [];
+  const asserts = (words: readonly string[], forms: readonly string[]) => words.find((word) => forms.some((form) => sameWord(word, form)));
+
+  for (const [concept, forms] of Object.entries(SCOPE_CONCEPTS)) {
+    const hit = asserts(claim, forms);
+    if (hit && !asserts(source, forms)) issues.push({ code: "inflated_scope", detail: `${concept}:${hit}` });
+  }
+  const outcome = asserts(claim, OUTCOME_CONCEPT);
+  if (outcome && !asserts(source, OUTCOME_CONCEPT)) issues.push({ code: "unsupported_outcome", detail: outcome });
+
+  const sourceRoots = new Set([...source.map(claimRoot), ...source.map(stem)]);
+  const groupOf = (word: string) => PARAPHRASE_GROUPS.findIndex((group) => group.some((form) => sameWord(word, form) || claimRoot(word) === form));
+  const sourceGroups = new Set(source.map(groupOf).filter((index) => index >= 0));
+  const allowedRoots = new Set(rawWords(allowed.join(" \n ")).map(claimRoot));
+  // Scope and outcome words are judged by their own checks above, never twice.
+  const conceptWords = [...Object.values(SCOPE_CONCEPTS).flat(), ...OUTCOME_CONCEPT];
+  const content = [...new Set(claim)].filter((word) =>
+    word.length >= 3 && !/^\d/.test(word) && !CLAIM_FUNCTION_WORDS.has(word) && !GENERIC_WORDS.has(stem(word)) && !allowedRoots.has(claimRoot(word)) &&
+    !conceptWords.some((form) => sameWord(word, form)));
+  const unsupported = content.filter((word) => {
+    if (sourceRoots.has(claimRoot(word)) || sourceRoots.has(stem(word))) return false;
+    if (hasArabic(word) && source.some((form) => sameWord(word, form) || sameWord(form, word))) return false;
+    const group = groupOf(word);
+    return !(group >= 0 && sourceGroups.has(group));
+  });
+  if (unsupported.length >= 2 && unsupported.length * 3 >= content.length) {
+    issues.push({ code: "unsupported_paraphrase", detail: unsupported.slice(0, 4).join(",") });
+  }
+  return issues;
+}
+
 function letterShare(text: string) {
   const arabic = (text.match(ARABIC_LETTER) || []).length;
   const latin = (text.match(LATIN_LETTER) || []).length;
@@ -277,6 +408,9 @@ export const AUDIT_VIOLATION_CODES = [
   "missing_interview_coverage",
   "missing_cv_bullets",
   "unverified_posting_keyword",
+  "inflated_scope",
+  "unsupported_outcome",
+  "unsupported_paraphrase",
   "language_mismatch",
 ] as const;
 export type AuditViolationCode = (typeof AUDIT_VIOLATION_CODES)[number];
@@ -309,6 +443,11 @@ type Segment = {
    * keywords this sentence may use (see mirrorableText). Absent: not checked.
    */
   keywordSources?: string[];
+  /**
+   * CV bullets, letter body paragraphs, talking points: what the sentence's
+   * meaning and scope must stay within (claimMeaningIssues). Absent: not checked.
+   */
+  meaningSources?: string[];
 };
 
 export function auditApplicationMaterials(
@@ -370,6 +509,7 @@ export function auditApplicationMaterials(
       numbers: yearsOf([bullet.requirementId]),
       claim: true,
       keywordSources: mirrorableText(context, [bullet.requirementId], [bullet.evidenceItemId]),
+      meaningSources: mirrorableText(context, [bullet.requirementId], [bullet.evidenceItemId]),
     });
   });
   if (!draft.tailoredCvBullets.length && groundableRequirements(context).length) flag("tailoredCvBullets", "missing_cv_bullets");
@@ -402,6 +542,7 @@ export function auditApplicationMaterials(
       numbers: yearsOf(paragraph.requirementIds),
       claim: true,
       keywordSources: [...mirrorableText(context, paragraph.requirementIds, paragraph.evidenceItemIds), ...optionVocabulary],
+      meaningSources: mirrorableText(context, paragraph.requirementIds, paragraph.evidenceItemIds),
     });
   });
   // Opening and closing cite nothing: only what the body already grounded, plus the user's own company / role names.
@@ -448,7 +589,14 @@ export function auditApplicationMaterials(
         pointEvidence.push(id);
         if (!evidence.isSubstantiated) flag(`${pointPath}.evidenceItemIds`, "unsubstantiated_evidence", id);
       }
-      segments.push({ path: `${pointPath}.text`, text: point.text, vocabulary: point.evidenceItemIds.map(excerpt), numbers: [], claim: true });
+      segments.push({
+        path: `${pointPath}.text`,
+        text: point.text,
+        vocabulary: point.evidenceItemIds.map(excerpt),
+        numbers: [],
+        claim: true,
+        meaningSources: point.evidenceItemIds.map(excerpt),
+      });
     });
     const requirementVocabulary = requirementWords(requirement);
     segments.push({
@@ -495,6 +643,10 @@ export function auditApplicationMaterials(
       for (const token of new Set(wordTokens(segment.text))) {
         if (keywordTokens.has(token) && !backed.has(token) && !gapTokens.has(token)) flag(segment.path, "unverified_posting_keyword", token);
       }
+    }
+    if (segment.meaningSources) {
+      // The user's own company / role names are never a claim about the candidate.
+      for (const issue of claimMeaningIssues(segment.text, segment.meaningSources, optionVocabulary)) flag(segment.path, issue.code, issue.detail);
     }
   }
 

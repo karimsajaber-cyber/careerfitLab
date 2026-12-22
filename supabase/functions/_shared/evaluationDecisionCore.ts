@@ -30,8 +30,9 @@
 // - A gap's cause, its defensibility, and its closure are separate: closure
 //   says what closes it (profile update, learning, a credential, time in a
 //   role, or nothing), a PROVISIONAL time estimate, and whether that fits the
-//   caller's application window. A window never changes the decision itself;
-//   it adds a NOT_CLOSEABLE_IN_WINDOW reason and an honest headline.
+//   caller's application window. With a window, a MANDATORY gap that cannot
+//   close in time lowers the decision (IMPROVE_FIRST if nothing argues for it,
+//   else at most APPLY_WITH_CONDITIONS); it never produces DO_NOT_APPLY.
 // - Strengths cite only substantiated evidence the match cited. Action items,
 //   gap analysis, reasons, and linked evidence cite only real requirement and
 //   evidence ids, and carry the Cycle 2 gapNote verbatim: no generic advice.
@@ -619,17 +620,27 @@ export function gapClosure(
   };
 }
 
-/** Gaps that matter (uncompensated, non-barrier, MODERATE / CRITICAL) and cannot close in the window. */
+/**
+ * Gaps that matter (uncompensated, non-barrier, MODERATE / CRITICAL) and cannot
+ * close in the window, and what that does to the decision. Decisive gaps are
+ * the MANDATORY ones: one that nothing argues for (NOT_DEFENSIBLE) means
+ * IMPROVE_FIRST; if every decisive gap is ARGUABLE the decision is capped at
+ * APPLY_WITH_CONDITIONS. No window, or nothing decisive out of reach: NONE.
+ */
 export function assessApplicationWindow(gapAnalysis: readonly GapAnalysisEntry[], applicationWindowDays: number | null): ApplicationWindowAssessment {
-  if (applicationWindowDays === null) return { daysRemaining: null, notCloseableInWindowIds: [] };
+  if (applicationWindowDays === null) return { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" };
+  const late = gapAnalysis.filter((entry) =>
+    entry.priority !== "DISQUALIFIER" && !entry.compensated &&
+    (entry.gapSeverity === "MODERATE" || entry.gapSeverity === "CRITICAL") &&
+    (entry.closure?.windowFit === "EXCEEDS_WINDOW" || entry.closure?.windowFit === "NOT_CLOSEABLE"));
+  const decisive = late.filter((entry) => entry.priority === "MANDATORY");
   return {
     daysRemaining: applicationWindowDays,
-    notCloseableInWindowIds: gapAnalysis
-      .filter((entry) =>
-        entry.priority !== "DISQUALIFIER" && !entry.compensated &&
-        (entry.gapSeverity === "MODERATE" || entry.gapSeverity === "CRITICAL") &&
-        (entry.closure?.windowFit === "EXCEEDS_WINDOW" || entry.closure?.windowFit === "NOT_CLOSEABLE"))
-      .map((entry) => entry.requirementId),
+    notCloseableInWindowIds: late.map((entry) => entry.requirementId),
+    decisiveGapIds: decisive.map((entry) => entry.requirementId),
+    effect: !decisive.length
+      ? "NONE"
+      : decisive.some((entry) => entry.closure?.defensibility === "NOT_DEFENSIBLE") ? "IMPROVE_FIRST" : "CAPPED_AT_CONDITIONS",
   };
 }
 
@@ -924,6 +935,8 @@ type DecisionContext = {
   competitiveness: CompetitivenessDimension;
   readiness: ReadinessDimension;
   screening: ScreeningAssessment;
+  /** Optional: absent (or effect NONE) leaves the decision exactly as without a window. */
+  applicationWindow?: ApplicationWindowAssessment;
 };
 
 /**
@@ -934,14 +947,21 @@ type DecisionContext = {
  *   SIGNIFICANT_GAPS), never merely because a gap is MANDATORY.
  * - APPLY_NOW needs everything explicit: eligible, READY_NOW, competitive, no
  *   compensated MANDATORY gap, and no at-risk or unresolved likely knockout.
+ * - Gap-closure feasibility (only with a window): a MANDATORY gap that cannot
+ *   close before the posting does -> IMPROVE_FIRST when nothing argues for it,
+ *   otherwise at most APPLY_WITH_CONDITIONS (assessApplicationWindow). It can
+ *   only lower the decision, and never to DO_NOT_APPLY.
  * - Otherwise APPLY_WITH_CONDITIONS (unresolved conditions, compensated gaps,
  *   screening risk, targeted gaps).
  */
-export function decide({ eligibility, competitiveness, readiness, screening }: DecisionContext): Decision {
+export function decide({ eligibility, competitiveness, readiness, screening, applicationWindow }: DecisionContext): Decision {
   if (eligibility.status === "INELIGIBLE") return "DO_NOT_APPLY";
   if (readiness.status === "SIGNIFICANT_GAPS" || competitiveness.band === "WEAK" || readiness.criticalGapIds.length > 0) return "IMPROVE_FIRST";
+  const windowEffect = applicationWindow?.effect ?? "NONE";
+  if (windowEffect === "IMPROVE_FIRST") return "IMPROVE_FIRST";
   const screeningClear = screening.riskRequirementIds.length === 0 && screening.unresolvedRequirementIds.length === 0;
   if (
+    windowEffect === "NONE" &&
     eligibility.status === "ELIGIBLE" &&
     readiness.status === "READY_NOW" &&
     readiness.compensatedMandatoryGapIds.length === 0 &&
@@ -1182,7 +1202,7 @@ function buildHeadline(
   actionItems: readonly DecisionActionItem[],
   requirementsById: ReadonlyMap<string, JobRequirement>,
   language: EvaluationLanguage,
-  applicationWindow: ApplicationWindowAssessment = { daysRemaining: null, notCloseableInWindowIds: [] },
+  applicationWindow: ApplicationWindowAssessment = { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" },
 ): string {
   const ar = language === "ar";
   const textOf = (id: string) => quote(language, requirementsById.get(id)!.text);
@@ -1208,6 +1228,11 @@ function buildHeadline(
         return ar
           ? `قدّم بعد التأكد من الشرط: ${textOf(eligibility.unresolvedRequirementIds[0])}.`
           : `Apply once you confirm the condition: ${textOf(eligibility.unresolvedRequirementIds[0])}.`;
+      }
+      if (applicationWindow.effect === "CAPPED_AT_CONDITIONS") {
+        return ar
+          ? `يمكنك التقديم بشروط: لا يمكن سدّ ${textOf(applicationWindow.decisiveGapIds[0])} خلال ${applicationWindow.daysRemaining} يوماً المتبقية، لكن لديك أدلة قريبة؛ اعرضها بصراحة في طلبك.`
+          : `You can apply with conditions: ${textOf(applicationWindow.decisiveGapIds[0])} can't be closed in the ${applicationWindow.daysRemaining} days left, but you have related evidence; present it honestly in your application.`;
       }
       if (readiness.compensatedMandatoryGapIds.length) {
         return ar
@@ -1346,6 +1371,10 @@ export function findGroundingViolations(
     for (const id of result.applicationWindow.notCloseableInWindowIds) {
       if (!gapIds.has(id) || compensatedIds.has(id) || windowDays === null) violations.push(`applicationWindow:${id}`);
     }
+    // The decision effect is re-derived from the gap analysis: it cannot be forged either way.
+    if (JSON.stringify(assessApplicationWindow(result.gapAnalysis, windowDays)) !== JSON.stringify(result.applicationWindow)) {
+      violations.push("applicationWindow:assessment");
+    }
   }
   for (const compensation of result.competitiveness.compensations) {
     const tolerance = compensation.tolerance;
@@ -1387,10 +1416,10 @@ export function evaluateDecision(input: EvaluationDecisionInput): EvaluationOutc
   const competitiveness = evaluateCompetitiveness(assessed, language);
   const readiness = evaluateReadiness(eligibility, fit, competitiveness, assessed);
   const screeningAssessment = evaluateScreening(all, eligibility, applicationForm, language);
-  const context = { eligibility, competitiveness, readiness, screening: screeningAssessment };
-  const decision = decide(context);
   const gapAnalysis = buildGapAnalysis(all, competitiveness, language, applicationWindowDays);
   const applicationWindow = assessApplicationWindow(gapAnalysis, applicationWindowDays);
+  const context = { eligibility, competitiveness, readiness, screening: screeningAssessment, applicationWindow };
+  const decision = decide(context);
   const actionItems = buildActionItems(all, eligibility, competitiveness, language, applicationWindowDays);
   const explainable: ExplainableDecision = {
     decision,

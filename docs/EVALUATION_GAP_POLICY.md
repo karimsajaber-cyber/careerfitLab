@@ -37,7 +37,24 @@ Both `closure` and `gapCause` appear on every `gapAnalysis` entry and action ite
 
 `result.applicationWindow.notCloseableInWindowIds` lists the gaps that matter but can't close in time. A gap counts when it's uncompensated, isn't a barrier, is MODERATE / CRITICAL, and its fit is `EXCEEDS_WINDOW` / `NOT_CLOSEABLE`. Those gaps add a `NOT_CLOSEABLE_IN_WINDOW` reason. For `IMPROVE_FIRST`, the headline then says plainly that the posting is a longer-term target.
 
-**The window never changes the decision code.** Whether it should (e.g. a new decision for "not realistic for this posting") is an open product question.
+### The decision rule (minimal, only with a window)
+
+The **decisive** gaps (`applicationWindow.decisiveGapIds`) are the **MANDATORY** ones among `notCloseableInWindowIds`. `applicationWindow.effect` says what they do to the decision:
+
+| Decisive gaps | `effect` | Decision |
+|---|---|---|
+| none (or no window) | `NONE` | unchanged |
+| at least one `NOT_DEFENSIBLE` | `IMPROVE_FIRST` | **IMPROVE_FIRST** |
+| all `ARGUABLE` | `CAPPED_AT_CONDITIONS` | at most **APPLY_WITH_CONDITIONS** (no APPLY_NOW) |
+
+- The rule only ever lowers a decision.
+- It never produces `DO_NOT_APPLY`; that stays reserved for a proven barrier.
+- It's applied after the existing rules: barrier → `DO_NOT_APPLY`, then severity / readiness → `IMPROVE_FIRST`.
+- `TIGHT` (only the fast estimate fits) is not decisive.
+- PREFERRED and NICE_TO_HAVE gaps are reported but never decisive.
+- Compensated gaps are `DEFENSIBLE` and never listed.
+- In practice `CAPPED_AT_CONDITIONS` rarely changes the code: APPLY_NOW already requires every open gap to be MINOR. It mostly changes the headline. `IMPROVE_FIRST` is the effect that moves real cases.
+- The grounding check re-derives `applicationWindow` from the gap analysis, so the effect can't be softened.
 
 ## 3. Experience compensation (replaces the fixed 75% rule)
 
@@ -84,4 +101,31 @@ So a partial or offset requirement's wording can't be borrowed to match the post
 
 The `WORK_DOMAIN_NOT_NAMED` cause no longer tells the user to insert the domain into their profile; it says "if that role really involved it, say so".
 
-Not covered: synonyms and paraphrases a model could use for an unverified capability without using the posting's words. The fixed check can't see those; SHADOW-mode audit reports are where to measure it.
+### Claim meaning and scope
+
+Keywords aren't enough: a sentence can stay on-topic and still claim more than its evidence. Every CV bullet, letter body paragraph and interview talking point is also checked against its **sources**: the cited excerpts, plus the wording of a requirement those excerpts prove MET (`claimMeaningIssues`, deterministic, no AI):
+
+| Violation | Caught when the sentence… | Example against "building KoboToolbox survey forms and cleaning data in Excel" |
+|---|---|---|
+| `inflated_scope` | asserts authority (led, managed, supervised), ownership (owned, single-handedly, founded), seniority (senior, expert) or scale (organization-wide, national, every) that the sources don't | "**Led** the team building KoboToolbox survey forms…" |
+| `unsupported_outcome` | asserts a result (improved, increased, reduced, saved, successfully…) that the sources don't | "…cleaned data in Excel, **improving data quality**." |
+| `unsupported_paraphrase` | has at least 2 content words, and at least a third of its content, with no counterpart in the sources | "**Designed the monitoring framework and data quality strategy** using KoboToolbox." |
+
+Details:
+- **Counterpart:** the same word, the same root (cleaning / cleaned), or the same small paraphrase group (built ≈ created ≈ developed; wrote ≈ prepared ≈ drafted; BA ≈ bachelor's degree). Honest rewording passes.
+- **Arabic:** the scope and outcome lexicons cover it (قدت، أدرت، أشرفت، تحسين، زيادة، توفير…), with clitics allowed.
+- **No double-counting:** scope and outcome words are judged only by their own checks.
+- **Allowed scope:** when the evidence itself states the scope ("Supervised 5 enumerators"), the matching claim ("Led 5 enumerators") passes.
+- **Enforcement:** `ENFORCED` rejects; `SHADOW` flags.
+
+**Limits:** it uses lexicons, not semantic understanding. Idioms outside the lexicon ("took charge of") pass, and a synonym outside the paraphrase groups can be flagged. The calibration harness prints such borderline cases. SHADOW-mode audit reports are where to measure both kinds of error before ENFORCED.
+
+## 5. Calibration harness
+
+`npm run calibrate:evaluation` (`scripts/runCalibrationCases.mjs`) runs realistic cases through the real cores. It checks the expected outcome of each, prints observations for review, and tunes nothing:
+
+- **A:** strong fit with a minor gap inside the window.
+- **B:** years shortfall near the tolerance boundary: 6 of 8 years MANDATORY vs PREFERRED, plus a 10-year sweep comparing v1 and v2.
+- **C:** a learnable skill gap at 90 / 45 / 14 days.
+- **D:** a non-closeable years gap with a short deadline.
+- **E:** CV bullets: valid paraphrases vs unsupported paraphrase, inflated authority / scale / ownership, unsupported outcome.

@@ -292,6 +292,17 @@ export type GapClosure = {
   text: string;
 };
 
+/**
+ * What the window does to the decision (only with a window):
+ * NONE                 — no decisive gap is out of reach in time;
+ * CAPPED_AT_CONDITIONS — a decisive gap cannot close in time, but every such
+ *                        gap is ARGUABLE: at most APPLY_WITH_CONDITIONS;
+ * IMPROVE_FIRST        — a decisive gap cannot close in time and nothing in the
+ *                        profile argues for it (NOT_DEFENSIBLE).
+ */
+export const WINDOW_DECISION_EFFECTS = ["NONE", "CAPPED_AT_CONDITIONS", "IMPROVE_FIRST"] as const;
+export type WindowDecisionEffect = (typeof WINDOW_DECISION_EFFECTS)[number];
+
 /** The days left to apply, as the caller supplied them, and the gaps that cannot close in time. */
 export type ApplicationWindowAssessment = {
   /** Whole days until the posting closes; null when not supplied. */
@@ -301,6 +312,9 @@ export type ApplicationWindowAssessment = {
    * EXCEEDS_WINDOW or NOT_CLOSEABLE. Empty when no window was supplied.
    */
   notCloseableInWindowIds: string[];
+  /** The MANDATORY ones among notCloseableInWindowIds: they decide the effect. */
+  decisiveGapIds: string[];
+  effect: WindowDecisionEffect;
 };
 
 export type GapAnalysisEntry = {

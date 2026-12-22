@@ -356,6 +356,60 @@ assert.equal(
 }
 
 // ---------------------------------------------------------------------------
+// 5c. Claim meaning and scope: the cited evidence must carry what a sentence
+//     MEANS (paraphrase, scope, ownership, outcome), not just its words.
+// ---------------------------------------------------------------------------
+{
+  const MEANING = ["inflated_scope", "unsupported_outcome", "unsupported_paraphrase"];
+  const meaning = (report) => report.violations.filter((v) => MEANING.includes(v.code)).map((v) => `${v.path}:${v.code}:${v.detail}`);
+  const bullet0 = (text) => audit(mutate(VALID_EN, (d) => { d.tailoredCvBullets[0].text = text; }), CTX_EN, "en");
+  // ev_2: "building KoboToolbox survey forms and cleaning data in Excel"
+
+  // Valid paraphrases pass: synonyms, inflection, reordering.
+  for (const text of [
+    "Created KoboToolbox survey forms and cleaned the survey data in Excel.",
+    "Developed survey forms in KoboToolbox; cleaned collected data in Excel.",
+  ]) assert.deepEqual(meaning(bullet0(text)), [], text);
+  assert.deepEqual(meaning(audit(mutate(VALID_EN, (d) => { d.tailoredCvBullets[2].text = "Created a Power BI dashboard that tracked 12 project indicators for internal use."; }), CTX_EN, "en")), []);
+
+  // Unsupported paraphrase: on-topic words, a different (bigger) claim than the evidence makes.
+  assert.deepEqual(meaning(bullet0("Designed the monitoring framework and data quality strategy using KoboToolbox.")), [
+    "tailoredCvBullets[0].text:unsupported_paraphrase:designed,monitoring,framework,quality",
+  ]);
+  // Inflated authority and implied ownership / scale.
+  assert.deepEqual(meaning(bullet0("Led the team building KoboToolbox survey forms and cleaning data in Excel.")), ["tailoredCvBullets[0].text:inflated_scope:authority:led"]);
+  assert.deepEqual(meaning(bullet0("Single-handedly built organization-wide KoboToolbox survey forms and cleaned data in Excel.")), [
+    "tailoredCvBullets[0].text:inflated_scope:ownership:single-handedly",
+    "tailoredCvBullets[0].text:inflated_scope:scale:organization-wide",
+  ]);
+  assert.deepEqual(meaning(audit(mutate(VALID_EN, (d) => { d.tailoredCvBullets[1].text = "Senior M&E Assistant at a local NGO from March 2022 to February 2024."; }), CTX_EN, "en")), [
+    "tailoredCvBullets[1].text:inflated_scope:seniority:senior",
+  ]);
+  // An outcome the evidence never states.
+  assert.deepEqual(meaning(bullet0("Built KoboToolbox survey forms and cleaned data in Excel, improving data quality.")), ["tailoredCvBullets[0].text:unsupported_outcome:improving"]);
+
+  // The same checks run on letter paragraphs and interview talking points.
+  assert.ok(meaning(audit(mutate(VALID_EN, (d) => { d.coverLetter.body[1].text = "I also managed a Power BI dashboard tracking 12 project indicators and wrote quarterly donor reports in English."; }), CTX_EN, "en"))
+    .includes("coverLetter.body[1].text:inflated_scope:authority:managed"));
+  const pointPath = "interviewPrep[0].talkingPoints[0].text";
+  const point = audit(mutate(VALID_EN, (d) => { d.interviewPrep[0].talkingPoints[0].text = "I led the NGO's M&E work and successfully reduced reporting delays."; }), CTX_EN, "en");
+  assert.ok(meaning(point).some((v) => v.startsWith(`${pointPath}:inflated_scope:authority`)), JSON.stringify(meaning(point)));
+  assert.ok(meaning(point).some((v) => v.startsWith(`${pointPath}:unsupported_outcome`)));
+
+  // Arabic: inflated authority and outcome are caught; honest rewording of ev_2 passes.
+  const arBullet0 = (text) => audit(mutate(VALID_AR, (d) => { d.tailoredCvBullets[0].text = text; }), CTX_AR, "ar");
+  // ev_2: "أعددت القيود اليومية والتسويات البنكية الشهرية باستخدام QuickBooks."
+  assert.deepEqual(meaning(arBullet0("أعددت القيود اليومية والتسويات البنكية الشهرية باستخدام QuickBooks.")), []);
+  assert.deepEqual(meaning(arBullet0("قدت فريق إعداد القيود اليومية والتسويات البنكية الشهرية باستخدام QuickBooks.")), ["tailoredCvBullets[0].text:inflated_scope:authority:قدت"]);
+  assert.deepEqual(meaning(arBullet0("أعددت القيود اليومية والتسويات البنكية باستخدام QuickBooks، ما أدى إلى تحسين دقة الحسابات.")), ["tailoredCvBullets[0].text:unsupported_outcome:تحسين"], "an outcome word is judged once, as an outcome");
+
+  // Scope the evidence itself states is allowed (helper, direct).
+  assert.deepEqual(m.claimMeaningIssues("Led a team of 5 enumerators on a household survey.", ["Supervised 5 enumerators on a household survey."]), []);
+  assert.deepEqual(m.claimMeaningIssues("Reduced reporting time by automating the survey cleaning.", ["Automated survey cleaning, which reduced reporting time."]), []);
+  for (const code of MEANING) assert.ok(m.AUDIT_VIOLATION_CODES.includes(code));
+}
+
+// ---------------------------------------------------------------------------
 // 6. Interview preparation: gaps only, honest focus, every key gap covered.
 // ---------------------------------------------------------------------------
 {
@@ -693,7 +747,7 @@ const MISSING_CLAIMED_AR = mutate(VALID_AR, (d) => {
   const openai = fakeOpenAI([HALLUCINATED_EN, VALID_EN]);
   const rejected = await run({ store, openai });
   assert.deepEqual([rejected.outcome.ok, rejected.outcome.stage, rejected.outcome.reason], [false, "audit", "audit_rejected"]);
-  assert.deepEqual(rejected.outcome.auditViolationCodes, ["overstated_coverage", "ungrounded_term", "unknown_evidence_id", "unverified_posting_keyword"], "an unknown id also leaves its words and posting keywords ungrounded");
+  assert.deepEqual(rejected.outcome.auditViolationCodes, ["overstated_coverage", "ungrounded_term", "unknown_evidence_id", "unsupported_paraphrase", "unverified_posting_keyword"], "an unknown id also leaves its words, keywords, and meaning ungrounded");
   assert.equal(m.applicationMaterialsFailureResponse(rejected.outcome).status, 502);
   const row = store.all()[0];
   assert.equal(row.status, "failed");
@@ -721,7 +775,7 @@ const MISSING_CLAIMED_AR = mutate(VALID_AR, (d) => {
   assert.equal(shadow.outcome.mode, "shadow");
   assert.equal(shadow.outcome.audit.passed, false);
   assert.equal(shadow.outcome.audit.enforced, false);
-  assert.deepEqual(shadow.outcome.audit.violations.map((violation) => violation.code).sort(), ["overstated_coverage", "ungrounded_term", "ungrounded_term", "unknown_evidence_id", "unverified_posting_keyword"]);
+  assert.deepEqual(shadow.outcome.audit.violations.map((violation) => violation.code).sort(), ["overstated_coverage", "ungrounded_term", "ungrounded_term", "unknown_evidence_id", "unsupported_paraphrase", "unverified_posting_keyword"]);
   assert.deepEqual(shadow.outcome.audit.violations.find((violation) => violation.code === "unverified_posting_keyword"), { path: "tailoredCvBullets[0].text", code: "unverified_posting_keyword", detail: "kobotoolbox" });
   assert.equal(shadowStore.all()[0].status, "succeeded");
   assert.equal(shadowStore.all()[0].auditPassed, false);

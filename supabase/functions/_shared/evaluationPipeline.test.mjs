@@ -463,7 +463,7 @@ async function assertRejectedEarly(label, scenario, body, { stage = "request", r
     await assertRejectedEarly(`application window ${JSON.stringify(days)}`, EN, requestBody(EN, { applicationWindowDays: days }), { code });
   }
   // Without a window, closure is estimated but not compared to one.
-  assert.deepEqual(first.result.applicationWindow, { daysRemaining: null, notCloseableInWindowIds: [] });
+  assert.deepEqual(first.result.applicationWindow, { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" });
   assert.ok(first.result.gapAnalysis.every((entry) => entry.closure.windowFit === "NO_WINDOW" || entry.closure.windowFit === "NOT_CLOSEABLE"));
   // A window reaches Cycle 3 unchanged (signed replay: zero AI calls) and is part of the run's identity:
   // the same request with another window is a different run, never a replay of the first.
@@ -471,7 +471,9 @@ async function assertRejectedEarly(label, scenario, body, { stage = "request", r
   const windowed = await run(EN, { store: windowStore, body: replayBody(EN, first, { extra: { applicationWindowDays: 30 } }) });
   assert.equal(windowed.outcome.ok, true, JSON.stringify(windowed.outcome));
   assert.equal(windowed.outcome.result.applicationWindow.daysRemaining, 30);
-  assert.equal(windowed.outcome.result.decision.decision, first.result.decision.decision, "the window never changes the decision code");
+  // req_2 (3+ years, MANDATORY, 1 year short, nothing argues for it) cannot close in 30 days: the window decides.
+  assert.equal(first.result.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.deepEqual([windowed.outcome.result.applicationWindow.effect, windowed.outcome.result.decision.decision], ["IMPROVE_FIRST", "IMPROVE_FIRST"]);
   const direct = m.evaluateDecision({
     language: EN.job.language,
     jobDescription: EN.job.jobDescription,

@@ -20,6 +20,7 @@
     "test:semantic-provider-eval": "node supabase/functions/_shared/semanticProviderQualityEvaluation.test.mjs",
     "eval:semantic-provider": "node supabase/functions/_shared/semanticProviderQualityEvaluation.mjs",
     "benchmark:evaluation": "node scripts/runEvaluationBenchmark.mjs",
+    "calibrate:evaluation": "node scripts/runCalibrationCases.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

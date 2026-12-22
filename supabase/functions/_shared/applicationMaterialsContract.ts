@@ -26,7 +26,8 @@ import {
 import { DECISIONS, Decision, EVALUATION_DECISION_CONTRACT_VERSION } from "./evaluationDecisionContract.ts";
 
 export const APPLICATION_MATERIALS_CONTRACT_VERSION = "application-materials.v1";
-// v2: adds the posting-keyword guard (unverified_posting_keyword).
+// v2: adds the posting-keyword guard (unverified_posting_keyword) and the claim
+// meaning guard (inflated_scope, unsupported_outcome, unsupported_paraphrase).
 export const APPLICATION_MATERIALS_AUDIT_VERSION = "application-materials-audit.v2";
 
 export type MaterialsLanguage = "ar" | "en";
