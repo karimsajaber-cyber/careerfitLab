@@ -50,12 +50,10 @@ async function setup() {
     insert into applications(applicant_id,status) select id,'accepted' from applicants;
   `);
   await sql("insert into career_profiles select id,$1::jsonb from auth.users", [candidate.storedProfile]);
-  for (const fixture of fixtures.slice(0,-1)) await sql(await read(fixture + "_review.sql"));
-  // The original security_invoker cost view needs the Supabase service-role
-  // default SELECT on prices. Plain PostgreSQL lacks Supabase default grants.
-  await sql("grant select on ai_model_prices to service_role");
-  await sql(await read(fixtures.at(-1) + "_review.sql"));
+  for (const fixture of fixtures) await sql(await read(fixture + "_review.sql"));
   await sql("alter table public.job_evaluations validate constraint job_evaluations_request_key_check");
+  await service("select estimated_usd from scoped_ai_attempt_costs");
+  await assert.rejects(service("select source from ai_model_prices"), { code: "42501" });
   console.log("PostgreSQL", (await sql("show server_version")).rows[0].server_version, "migration PASS");
 }
 
@@ -171,6 +169,22 @@ async function request(endpoint = "evaluate-job-fit", token = "tester", extra = 
 }
 const evaluate = (key, token = "tester") => request(undefined, token, { idempotencyKey: String(key).padStart(16, "0") });
 
+async function rejectForeignSignatures(local, foreign) {
+  const before = calls.length;
+  for (const field of ["requirementParseResultSignature", "candidateEvidenceSignature"]) {
+    const response = await request(undefined, "tester", {
+      requirementParseResult: local.requirementParseResult,
+      requirementParseResultSignature: local.requirementParseResultSignature,
+      candidateEvidence: local.candidateEvidence,
+      candidateEvidenceSignature: local.candidateEvidenceSignature,
+      [field]: foreign[field],
+    });
+    assert.equal(response.status, 400);
+    assert.deepEqual(response.fieldErrors, [{ path: field, code: "invalid_signature" }]);
+  }
+  assert.equal(calls.length, before);
+}
+
 async function test() {
   await setup();
   await loadHandlers();
@@ -184,6 +198,7 @@ async function test() {
     ]) await assert.rejects(as(role, tester, "select " + expr), { code: "42501" });
     await assert.rejects(as(role, tester, "select * from job_evaluation_test_accounts"), { code: "42501" });
     await assert.rejects(as(role, tester, "select * from scoped_ai_attempt_costs"), { code: "42501" });
+    await assert.rejects(as(role, tester, "select model from ai_model_prices"), { code: "42501" });
     await assert.rejects(as(role, tester, "select test_grant_id from job_evaluations"), { code: "42501" });
   }
   await assert.rejects(mode(true), /No active/);
@@ -195,9 +210,12 @@ async function test() {
   for (const name of ["parse-job-requirements", "match-candidate-evidence"]) {
     for (const token of ["tester", "other"]) assert.equal((await request(name, token)).status, 503);
   }
+  // Simulate inconsistent switches. The database must still block both paths.
+  await sql("update job_requirement_parser_configuration set mode='on'; update evidence_matching_configuration set mode='on'");
   for (const rpc of ["reserve_job_requirement_parse", "reserve_evidence_matching"]) {
     assert.equal((await service("select " + rpc + "($1) id", [tester]))[0].id, null);
   }
+  await sql("update job_requirement_parser_configuration set mode='test'; update evidence_matching_configuration set mode='test'");
   await sql("update applications set status = 'pending'");
   assert.equal((await evaluate(1)).status, 403);
   await sql("update applications set status = 'accepted'");
@@ -318,6 +336,9 @@ async function test() {
   const normal = await evaluate(winner);
   assert.equal(normal.status, 200);
   assert.notEqual(normal.evaluationId, result.evaluationId);
+  assert.deepEqual(normal.requirementParseResult, result.requirementParseResult);
+  assert.deepEqual(normal.candidateEvidence, result.candidateEvidence);
+  await rejectForeignSignatures(normal, result);
   assert.equal((await repository.loadEvaluation(tester, normal.evaluationId)).id, normal.evaluationId);
   assert.equal((await evaluate(winner)).idempotentReplay, true);
   assert.equal((await request("parse-job-requirements")).status, 200);
@@ -329,6 +350,30 @@ async function test() {
   assert.equal(reads.includes("CAREERFIT_TEST_OPENROUTER_API_KEY"), false);
   assert.deepEqual(await service("select run_count from job_evaluation_daily_usage"), [{run_count:1},{run_count:1}]);
   assert.equal((await service("select * from scoped_ai_attempt_costs where not is_test")).length, 4);
+  await sql(`
+    update job_evaluation_configuration set mode='off';
+    update job_requirement_parser_configuration set per_user_daily_limit=3, global_daily_limit=3;
+    update evidence_matching_configuration set per_user_daily_limit=3, global_daily_limit=3;
+  `);
+  assert.equal((await evaluate(22)).status, 503);
+  const standaloneStart = calls.length;
+  assert.equal((await request("parse-job-requirements")).status, 200);
+  assert.equal((await request("match-candidate-evidence", "tester", { requirementParseResult: normal.requirementParseResult })).status, 200);
+  assert.deepEqual(calls.slice(standaloneStart).map(([, auth]) => auth),
+    ["Bearer normal-parser", "Bearer normal-matching", "Bearer normal-matching"]);
+  assert.equal((await request("parse-job-requirements")).status, 429);
+  await sql("update job_requirement_parser_configuration set mode='off'; update evidence_matching_configuration set mode='off'");
+  await grant(tester, 7);
+  await mode(true);
+  await rejectForeignSignatures(result, normal);
+  assert.equal((await control("admin_get_job_evaluation_testing()")).accounts.find(a => a.user_id === tester).used, 6);
+  await mode(false);
+  console.log("Both replay signatures rejected across modes in both directions, independent standalone switches PASS");
+  await sql(`
+    update job_evaluation_configuration set mode='on';
+    update job_requirement_parser_configuration set mode='on';
+    update evidence_matching_configuration set mode='on';
+  `);
   await sql(await read("job_evaluation_scoped_testing_rollback_review.sql"));
   assert.equal((await evaluate(21)).status, 200);
   await assert.rejects(mode(true), { code: "42883" });

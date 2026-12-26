@@ -496,7 +496,7 @@ export async function runJobEvaluationForUser(
     if (!parsed.value.requirements.length) {
       return fail("request", "no_requirements", { errors: [{ path: "requirementParseResult.requirements", code: "empty" }] });
     }
-    const material = await requirementsReplayMaterial({ userId, jobDescriptionSha256, requirementParseResult: parsed.value });
+    const material = await requirementsReplayMaterial({ test, userId, jobDescriptionSha256, requirementParseResult: parsed.value });
     if (!(await signer.verify(material, request.value.requirementParseResult.signature))) {
       return fail("request", "invalid_request", { errors: [{ path: "requirementParseResultSignature", code: "invalid_signature" }] });
     }
@@ -509,7 +509,7 @@ export async function runJobEvaluationForUser(
     const matches = validateRequirementMatchSet(payload.matches, replayedRequirements.requirements, evidence.value.evidence);
     if (!matches.ok) return fail("request", "invalid_request", { errors: prefixed("candidateEvidence.matches", matches.errors) });
     const candidateEvidence = { evidence: evidence.value, matches: matches.value };
-    const material = await evidenceReplayMaterial({ userId, jobDescriptionSha256, requirementParseResult: replayedRequirements, profileSha256, candidateEvidence });
+    const material = await evidenceReplayMaterial({ test, userId, jobDescriptionSha256, requirementParseResult: replayedRequirements, profileSha256, candidateEvidence });
     if (!(await signer.verify(material, signature))) {
       return fail("request", "invalid_request", { errors: [{ path: "candidateEvidenceSignature", code: "invalid_signature" }] });
     }
@@ -529,9 +529,9 @@ export async function runJobEvaluationForUser(
   });
 
   const signRequirements = async (payload: JobRequirementParseResult) =>
-    signer.sign(await requirementsReplayMaterial({ userId, jobDescriptionSha256, requirementParseResult: payload }));
+    signer.sign(await requirementsReplayMaterial({ test, userId, jobDescriptionSha256, requirementParseResult: payload }));
   const signEvidence = async (requirements: JobRequirementParseResult, payload: CandidateEvidencePayload) =>
-    signer.sign(await evidenceReplayMaterial({ userId, jobDescriptionSha256, requirementParseResult: requirements, profileSha256, candidateEvidence: payload }));
+    signer.sign(await evidenceReplayMaterial({ test, userId, jobDescriptionSha256, requirementParseResult: requirements, profileSha256, candidateEvidence: payload }));
 
   // Validates a stored (server-written) checkpoint before it is trusted again.
   const checkpointRequirements = (value: unknown): JobRequirementParseResult | null => {

@@ -41,6 +41,10 @@ alter table public.job_evaluations
 alter table public.job_requirement_parse_attempts add column is_test boolean not null default false;
 alter table public.evidence_matching_attempts add column is_test boolean not null default false;
 
+-- The invoker view joins prices. Grant only the columns it actually reads.
+grant select (model, input_usd_per_mtok, output_usd_per_mtok)
+  on public.ai_model_prices to service_role;
+
 -- Do not change existing totals. Keep the label even if the run link is cleared.
 create view public.scoped_ai_attempt_costs with (security_invoker = true) as
 select c.*, case c.cycle when 'requirements' then p.is_test when 'evidence' then m.is_test end as is_test
@@ -275,8 +279,8 @@ grant execute on function public.begin_test_job_evaluation(uuid,text),
   public.reserve_test_job_evaluation_step(uuid,uuid,text), public.reserve_job_evaluation_cycle_attempt(uuid,uuid,text)
   to service_role;
 
--- Standalone RPCs from quota hardening. Require ON under a lock and
--- exclude test charges from both rolling production counters.
+-- Standalone switches remain independent in OFF and ON. Lock out TEST
+-- even when a stage switch is inconsistent. Exclude test charges from quotas.
 create or replace function public.reserve_job_requirement_parse(
   p_user_id uuid
 )
@@ -297,7 +301,7 @@ begin
     raise exception 'User identifier is required' using errcode = '22023';
   end if;
 
-  perform 1 from public.job_evaluation_configuration where singleton and mode = 'on' for share;
+  perform 1 from public.job_evaluation_configuration where singleton and mode in ('off', 'on') for share;
   if not found then return null; end if;
   select * into v_config
   from public.job_requirement_parser_configuration
@@ -361,7 +365,7 @@ begin
     raise exception 'User identifier is required' using errcode = '22023';
   end if;
 
-  perform 1 from public.job_evaluation_configuration where singleton and mode = 'on' for share;
+  perform 1 from public.job_evaluation_configuration where singleton and mode in ('off', 'on') for share;
   if not found then return null; end if;
   select * into v_config
   from public.evidence_matching_configuration

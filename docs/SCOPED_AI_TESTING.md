@@ -1,26 +1,26 @@
 # Isolated AI testing
 
-**Review only.** The patch leaves existing modes unchanged and grants nobody access.
+**Review only.** The patch leaves existing modes unchanged and authorizes no test accounts.
 Karim and Nesma should compare the target schema, independently review the change
 and authorize a live integration test before relying on this in production.
 Do not run the normal activation instructions for a restricted test.
 
 | Mode | Full pipeline | Standalone parser and matching |
 | --- | --- | --- |
-| OFF | Disabled | Disabled |
+| OFF | Disabled | Each follows its own switch and normal quotas |
 | TEST | Accepted applicant with saved evidence and active Auth UUID grant, test key only | Disabled for everyone |
-| ON | Existing accepted users, normal keys, daily limits and retries | Normal keys and rolling limits |
+| ON | Existing accepted users, normal keys, daily limits and retries | Each follows its own switch and normal quotas |
 
 Modes apply to the whole installation. **If normal service is ON, leave it ON
 and use a separate, isolated installation for TEST.** The admin controls refuse
-to replace ON. Standalone reservations require both the pipeline and their own
-switch to be ON. Inventory any previously independent standalone use before
-migration. Resolve mixed deployments first.
+to replace ON. All three switches must be OFF to enter TEST. Outside TEST,
+an enabled standalone endpoint continues to use its normal credential.
 
 One evaluation can send three OpenRouter requests, all to `openai/gpt-5-mini`
 through `openrouter_responses`. Parsing creates one attempt, extraction and
 matching share a second, and the final decision is deterministic. The existing
-signing key protects replay. Each paid step requires a fresh database reservation.
+signing key protects replay. TEST signatures cannot cross into ON or vice versa.
+Existing ON signatures remain valid. Each paid step requires a fresh database reservation.
 The last check runs inside the matching timeout. Only the TEST secret is passed
 to those providers. An absent or blank key stops before reservation. A rejected
 key can consume an allowance. Neither case selects another credential.
@@ -44,7 +44,7 @@ and `pg_ctl`, and `CAREERFIT_PG_TEST_DIR` at a prefix containing `node_modules/p
 The script starts an empty SCRAM-protected loopback cluster, loads only the
 evaluation dependencies, runs the three real HTTP handlers with fake Supabase
 transport and fake provider responses, exercises rollback and removes the cluster.
-It simulates Auth, admin membership and service-role price visibility.
+It simulates Auth and admin membership. Price access comes from the migration.
 It does not exercise PostgREST, a hosted gateway, key validity or live costs.
 
 ## Review and deployment order
@@ -71,9 +71,10 @@ It does not exercise PostgREST, a hosted gateway, key validity or live costs.
 2. On a fresh installation only, review and apply the seven base files in the
    [existing order](EVALUATION_DEPLOYMENT_RUNBOOK.md#2-apply-the-sql-seven-files-in-this-order).
    Keep all modes OFF. On an existing installation skip those files. Verify
-   there are no conflicting new objects, overloads or dependencies. Check that
-   `service_role` can already read the invoker cost views and their backing
-   tables including prices. Do not expand client grants.
+   there are no conflicting new objects, overloads or dependencies. Record
+   existing price privileges. The migration grants `service_role` SELECT on
+   the model and two unit price columns used by the invoker views. Verify
+   cost reads after migration. Do not expand client grants.
 3. Apply `supabase/job_evaluation_scoped_testing_review.sql` once as a single
    transaction. It has a three-second lock timeout. On contention roll back
    and reschedule. Validate the request-key constraint separately to avoid a
@@ -223,7 +224,7 @@ Verify normal daily counters and standalone allowances were unaffected.
 2. After review, run `supabase/job_evaluation_scoped_testing_rollback_review.sql`
    as one transaction. It removes TEST entry points, restores the old mode
    constraints and cycle reservation, closes abandoned TEST leases and keeps
-   historical records, key separation, the private view and standalone quota
+   historical records, key separation, the private view, its price access and standalone quota
    exclusions. The forward file is single-use. A future reinstallation must
    account for retained objects.
 3. If code rollback is needed, restore the recorded versions of
