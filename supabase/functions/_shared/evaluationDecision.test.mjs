@@ -43,7 +43,7 @@ const parseResult = (job, requirementOverrides = {}) => ({
 });
 
 /** Build validated Cycle 1 + Cycle 2 payloads exactly as the pipeline would, then evaluate. */
-function prepare(job, candidate, { matchOverrides = {}, requirementOverrides = {}, applicationForm } = {}) {
+function prepare(job, candidate, { matchOverrides = {}, requirementOverrides = {}, applicationForm, applicationWindowDays } = {}) {
   const requirementParseResult = parseResult(job, requirementOverrides);
   const built = m.buildEvidenceMatchingInput({ storedProfile: candidate.storedProfile, jobDescription: job.jobDescription, requirementParseResult, language: job.language, asOf: TEST_AS_OF });
   assert.equal(built.ok, true, JSON.stringify(built));
@@ -52,6 +52,7 @@ function prepare(job, candidate, { matchOverrides = {}, requirementOverrides = {
   const matches = m.normalizeProviderMatches({ matches: providerMatches }, built.input.requirements, evidence.evidence);
   const input = { language: job.language, jobDescription: job.jobDescription, requirementParseResult, profile: built.input.profile, evidence, matches };
   if (applicationForm !== undefined) input.applicationForm = applicationForm;
+  if (applicationWindowDays !== undefined) input.applicationWindowDays = applicationWindowDays;
   return input;
 }
 const evaluate = (job, candidate, options) => {
@@ -62,7 +63,7 @@ const evaluate = (job, candidate, options) => {
   return { input, result: outcome.result };
 };
 
-const RESULT_KEYS = ["contractVersion", "language", "policy", "experienceAsOf", "eligibility", "fit", "competitiveness", "readiness", "screeningAssessment", "gapAnalysis", "decision", "linkedEvidence"];
+const RESULT_KEYS = ["contractVersion", "language", "policy", "experienceAsOf", "eligibility", "fit", "competitiveness", "readiness", "screeningAssessment", "gapAnalysis", "decision", "linkedEvidence", "applicationWindow"];
 
 /** Every id in the output must trace back to the inputs; checked on every result. */
 function assertGrounded({ input, result }) {
@@ -503,7 +504,7 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   const react = { requirementOverrides: { req_2: { experience: { minYears: 1, experienceType: "UNSPECIFIED", domain: "React applications" } } } };
   const reactResult = evaluate({ ...ARABIC_ACCOUNTANT, language: "en" }, ARABIC_ACCOUNTANT_CANDIDATE, react).result;
   const reactText = reactResult.competitiveness.compensations[0].text;
-  assert.match(reactText, /doesn't name “React applications” explicitly\. Name “React applications” in that role's description\./);
+  assert.match(reactText, /doesn't name “React applications” explicitly\. If that role really involved “React applications”, say so in its description\. Your cited projects back it up; point to them in your application\./);
   assert.doesNotMatch(reactText, /React applications projects/);
   for (const text of [reactText, causeOf(reactResult, "req_2").text]) assert.doesNotMatch(text, /\b\w+ applications projects\b/);
 
@@ -932,6 +933,188 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   const meta = new Set(["version", "calibrationStatus", "provisionalKeys", "naturalProofTiers"]);
   assert.deepEqual([...policy.provisionalKeys].sort(), Object.keys(policy).filter((key) => !meta.has(key)).sort());
   assert.ok(!("equivalentYearsCredit" in policy) && !("postingAlternativeYearsCredit" in policy), "no policy knob can grant fulfillment");
+}
+
+// ===========================================================================
+// Flexible experience compensation (policy v2): no fixed 75% share. The
+// tolerated shortfall depends on what the posting says: priority, scale
+// (absolute floor / cap in years), and a stated accepted alternative.
+// ===========================================================================
+{
+  const policy = m.EVALUATION_POLICY;
+  assert.ok(!("compensationMinYearsShare" in policy), "the fixed 75% share is gone");
+  assert.notEqual(policy.version, "evaluation-policy.v1-draft", "a policy change is a new version (new idempotent runs)");
+  const entry = ({ priority = "MANDATORY", minYears, work, applied = 0, alternatives = [], experienceType = "PROFESSIONAL" }) => ({
+    requirement: { priority, experience: { minYears, experienceType, domain: null }, acceptedAlternatives: alternatives },
+    match: { actualWorkYears: work, equivalentAppliedYears: applied, acceptedAlternativeSnippet: null },
+    cited: [],
+  });
+  // Scale cap: 8 of 10 years is 80% (offset under the old rule) but still 2 years short.
+  assert.deepEqual(m.compensationTolerance(entry({ minYears: 10, work: 8 })), { shortfallYears: 2, allowedShortfallYears: 1.5, postingStatesAlternative: false });
+  // Priority: the same 0.75-year shortfall of 2 years is too much for MANDATORY / PREFERRED, fine for NICE_TO_HAVE.
+  assert.equal(m.compensationTolerance(entry({ minYears: 2, work: 1.25 })).allowedShortfallYears, 0.4);
+  assert.equal(m.compensationTolerance(entry({ priority: "PREFERRED", minYears: 2, work: 1.25 })).allowedShortfallYears, 0.7);
+  assert.equal(m.compensationTolerance(entry({ priority: "NICE_TO_HAVE", minYears: 2, work: 1.25 })).allowedShortfallYears, 1);
+  // Floor: a few months short of a 1-year requirement is tolerated (0.2 x 1 < 0.25).
+  assert.equal(m.compensationTolerance(entry({ minYears: 1, work: 0.75 })).allowedShortfallYears, 0.25);
+  // The posting's own stated alternative ("or equivalent") widens the share, even when the match does not cite it.
+  const stated = m.compensationTolerance(entry({ minYears: 2, work: 1.25, alternatives: [{ kind: "EQUIVALENT_EXPERIENCE", sourceSnippet: "or equivalent" }] }));
+  assert.deepEqual(stated, { shortfallYears: 0.75, allowedShortfallYears: 0.7, postingStatesAlternative: true });
+  // Barriers are never compensated, so they have no tolerance.
+  assert.equal(m.compensationTolerance(entry({ priority: "DISQUALIFIER", minYears: 2, work: 1 })), null);
+
+  // End to end: PROFESSIONAL years, 1.25 of 2 credited. MANDATORY: not offset (IMPROVE_FIRST, as before);
+  // the same gap on a NICE_TO_HAVE requirement is offset and says how far short it is.
+  const niceToHave = evaluate(ENGLISH_FRONTEND_DEVELOPER, ENGLISH_PROJECT_BUILDER_CANDIDATE, {
+    requirementOverrides: { req_1: { ...NO_PROJECT_ALTERNATIVE.requirementOverrides.req_1, priority: "NICE_TO_HAVE", weight: 4 } },
+    matchOverrides: { req_1: { ...NO_PROJECT_ALTERNATIVE.matchOverrides.req_1, gapSeverity: "MINOR" } },
+  }).result;
+  const offset = niceToHave.competitiveness.compensations.find((c) => c.requirementId === "req_1");
+  assert.deepEqual(offset.tolerance, { shortfallYears: 0.75, allowedShortfallYears: 1, postingStatesAlternative: false });
+  const mandatory = evaluate(ENGLISH_FRONTEND_DEVELOPER, ENGLISH_PROJECT_BUILDER_CANDIDATE, NO_PROJECT_ALTERNATIVE).result;
+  assert.deepEqual(mandatory.competitiveness.compensations, []);
+
+  // Every compensation of a years requirement records its tolerance; the grounding check refuses one that exceeds it.
+  const { input, result } = evaluate(ENGLISH_FRONTEND_DEVELOPER, ENGLISH_PROJECT_BUILDER_CANDIDATE, YEARS_GAP("UNSPECIFIED"));
+  assert.deepEqual(result.competitiveness.compensations[0].tolerance, { shortfallYears: 0.125, allowedShortfallYears: 0.4, postingStatesAlternative: false });
+  const forged = clone(result);
+  forged.competitiveness.compensations[0].tolerance.shortfallYears = 0.9;
+  assert.ok(m.findGroundingViolations(forged, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches).includes("compensation:req_1:tolerance"));
+}
+
+// ===========================================================================
+// Gap cause vs. defensibility vs. learnability, and time-to-close vs. the
+// application window. The window never changes the decision code.
+// ===========================================================================
+{
+  const closureOf = (result, id) => result.gapAnalysis.find((entry) => entry.requirementId === id).closure;
+  const summary = (closure) => [closure.defensibility, closure.path, closure.learnable, closure.estimatedDays, closure.windowFit];
+
+  // Fresh graduate (no window): every gap is classified, nothing compared to a window.
+  const open = evaluate(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE).result;
+  assert.deepEqual(open.applicationWindow, { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" });
+  // Years: graded COMPENSABLE with real proof, so arguable, but only time in a role closes it.
+  assert.deepEqual(summary(closureOf(open, "req_2")), ["ARGUABLE", "EXPERIENCE_TIME", false, { min: 730, max: 730 }, "NO_WINDOW"]);
+  assert.match(closureOf(open, "req_2").text, /لا يسدّها التعلّم/);
+  // CPA certificate: learnable, but only by obtaining it.
+  assert.deepEqual(summary(closureOf(open, "req_4")), ["NOT_DEFENSIBLE", "CREDENTIAL", true, { min: 30, max: 180 }, "NO_WINDOW"]);
+  // A skill gap graded MODERATE: learnable in weeks.
+  assert.deepEqual(summary(closureOf(open, "req_5")), ["NOT_DEFENSIBLE", "SKILL_BUILDING", true, { min: 21, max: 60 }, "NO_WINDOW"]);
+  for (const item of open.decision.actionItems) assert.deepEqual(item.closure, closureOf(open, item.requirementId), "action items carry the same closure");
+  // The cause stays separate: closure never replaces gapCause.
+  assert.equal(closureOf(open, "req_2").text.includes("gapCause"), false);
+
+  // Same profile, 30 days left: the years gap cannot close in time, the others can (tightly).
+  const windowed = evaluate(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE, { applicationWindowDays: 30 }).result;
+  assert.equal(windowed.decision.decision, open.decision.decision, "already IMPROVE_FIRST: the window adds no new effect");
+  // req_2 is MANDATORY and out of reach, but ARGUABLE (compensable proof): capped, not forced.
+  assert.deepEqual(windowed.applicationWindow, { daysRemaining: 30, notCloseableInWindowIds: ["req_2"], decisiveGapIds: ["req_2"], effect: "CAPPED_AT_CONDITIONS" });
+  assert.equal(closureOf(windowed, "req_2").windowFit, "EXCEEDS_WINDOW");
+  assert.equal(closureOf(windowed, "req_4").windowFit, "TIGHT");
+  assert.equal(closureOf(windowed, "req_5").windowFit, "TIGHT");
+  assert.match(closureOf(windowed, "req_2").text, /يتجاوز 30 يوماً المتبقية للتقديم/);
+  assert.ok(codes(windowed).includes("NOT_CLOSEABLE_IN_WINDOW"));
+  assert.deepEqual(windowed.decision.reasons.find((r) => r.code === "NOT_CLOSEABLE_IN_WINDOW").requirementIds, ["req_2"]);
+  assert.match(windowed.decision.headline, /خلال 30 يوماً المتبقية للتقديم/, "IMPROVE_FIRST says honestly that the gap can't close in time");
+
+  // English, 45 days: the switcher's missing 3 years are already NON_BRIDGEABLE (not repeated as a reason),
+  // but the headline still says the posting is a longer-term target.
+  const switcher = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, { applicationWindowDays: 45 }).result;
+  assert.equal(switcher.decision.decision, "IMPROVE_FIRST");
+  assert.deepEqual(switcher.applicationWindow.notCloseableInWindowIds, ["req_2"]);
+  assert.ok(!codes(switcher).includes("NOT_CLOSEABLE_IN_WINDOW"));
+  assert.match(switcher.decision.headline, /can't realistically be closed in the 45 days left to apply/);
+  assert.match(closureOf(switcher, "req_2").text, /^Nothing in your profile argues for this yet\. Study can't close this: it needs about 3 more years of verified work \(1095 days\)\. That does not fit the 45 days left to apply\.$/);
+  // An unstated condition is a profile update, not a skill: closeable in days, if it is true.
+  assert.deepEqual(summary(closureOf(switcher, "req_7")), ["NOT_DEFENSIBLE", "PROFILE_UPDATE", false, { min: 0, max: 2 }, "WITHIN_WINDOW"]);
+  assert.match(closureOf(switcher, "req_7").text, /^Nothing in your profile argues for this yet\. If it is true, stating it/);
+
+  // A compensated gap is defensible and never a window blocker, even when time alone could not close it.
+  const compensated = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, { applicationWindowDays: 30 }).result;
+  assert.equal(closureOf(compensated, "req_2").defensibility, "DEFENSIBLE");
+  assert.deepEqual(compensated.applicationWindow.notCloseableInWindowIds, []);
+  assert.equal(closureOf(compensated, "req_3").defensibility, "ARGUABLE", "TRANSFERABLE with proof, below the policy");
+
+  // A proven-missing barrier cannot be closed or defended.
+  const barrier = evaluate(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, { matchOverrides: { req_7: RESIDENCY.en.missing } }).result;
+  assert.deepEqual(summary(closureOf(barrier, "req_7")), ["NOT_DEFENSIBLE", "NOT_CLOSEABLE", false, null, "NOT_CLOSEABLE"]);
+
+  // Boundaries: max <= window fits, min <= window is tight.
+  assert.equal(closureOf(evaluate(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE, { applicationWindowDays: 60 }).result, "req_5").windowFit, "WITHIN_WINDOW");
+  assert.equal(closureOf(evaluate(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE, { applicationWindowDays: 21 }).result, "req_5").windowFit, "TIGHT");
+  assert.equal(closureOf(evaluate(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE, { applicationWindowDays: 20 }).result, "req_5").windowFit, "EXCEEDS_WINDOW");
+
+  // The window is validated: whole days, 0..365.
+  for (const [value, code] of [[-1, "out_of_range"], [366, "out_of_range"], [1.5, "wrong_type"], ["30", "wrong_type"]]) {
+    const outcome = m.evaluateDecision({ ...prepare(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE), applicationWindowDays: value });
+    assert.deepEqual([outcome.ok, outcome.reason, outcome.errors], [false, "invalid_application_window", [{ path: "applicationWindowDays", code }]], String(value));
+  }
+  assert.equal(m.evaluateDecision({ ...prepare(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE), applicationWindowDays: 0 }).ok, true);
+
+  // A forged closure or window list is a grounding violation.
+  const input = prepare(ARABIC_ACCOUNTANT, ARABIC_FRESH_GRADUATE_CANDIDATE, { applicationWindowDays: 30 });
+  const violationsOf = (change) => {
+    const result = clone(m.evaluateDecision(input).result);
+    change(result);
+    return m.findGroundingViolations(result, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches);
+  };
+  assert.ok(violationsOf((r) => { r.gapAnalysis.find((e) => e.requirementId === "req_2").closure.windowFit = "WITHIN_WINDOW"; }).includes("closure:req_2"));
+  assert.ok(violationsOf((r) => { r.decision.actionItems[0].closure.learnable = true; }).some((v) => v.startsWith("closure:")));
+  assert.ok(violationsOf((r) => { r.applicationWindow.notCloseableInWindowIds.push("req_1"); }).includes("applicationWindow:req_1"));
+}
+
+// ===========================================================================
+// Gap-closure feasibility in the decision. Only with a window, only MANDATORY
+// gaps: out of reach + NOT_DEFENSIBLE -> IMPROVE_FIRST; out of reach + ARGUABLE
+// -> at most APPLY_WITH_CONDITIONS. Never DO_NOT_APPLY; no window = unchanged.
+// ===========================================================================
+{
+  // English M&E officer: 2 of 3 required years (MANDATORY, MODERATE, nothing argues for it).
+  const none = evaluate(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE).result;
+  const roomy = evaluate(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, { applicationWindowDays: 365 }).result;
+  const short = evaluate(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, { applicationWindowDays: 30 }).result;
+  assert.equal(none.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.deepEqual([roomy.applicationWindow.effect, roomy.decision.decision], ["NONE", "APPLY_WITH_CONDITIONS"], "the year fits in 365 days: unchanged");
+  assert.deepEqual(short.applicationWindow, { daysRemaining: 30, notCloseableInWindowIds: ["req_2"], decisiveGapIds: ["req_2"], effect: "IMPROVE_FIRST" });
+  assert.equal(short.decision.decision, "IMPROVE_FIRST");
+  assert.match(short.decision.headline, /can't realistically be closed in the 30 days left to apply/);
+  assert.ok(codes(short).includes("NOT_CLOSEABLE_IN_WINDOW"));
+  // Every other dimension is untouched: the window acts on the decision only.
+  for (const key of ["eligibility", "fit", "competitiveness", "readiness", "screeningAssessment"]) assert.deepEqual(short[key], none[key], key);
+
+  // A learnable skill gap (Arabic accountant, accounting system graded MODERATE + BRIDGEABLE: 21–60 days).
+  const skill = { matchOverrides: { req_3: { gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE" } } };
+  const fits = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, { ...skill, applicationWindowDays: 90 }).result;
+  const tooLate = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, { ...skill, applicationWindowDays: 14 }).result;
+  assert.deepEqual([fits.applicationWindow.effect, fits.decision.decision], ["NONE", "APPLY_WITH_CONDITIONS"]);
+  assert.deepEqual([tooLate.applicationWindow.decisiveGapIds, tooLate.applicationWindow.effect, tooLate.decision.decision], [["req_3"], "IMPROVE_FIRST", "IMPROVE_FIRST"]);
+  // The same gap graded TRANSFERABLE with real proof is ARGUABLE: capped, not forced to IMPROVE_FIRST.
+  const arguable = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, { matchOverrides: { req_3: { gapSeverity: "MODERATE" } }, applicationWindowDays: 14 }).result;
+  assert.deepEqual([arguable.applicationWindow.effect, arguable.decision.decision], ["CAPPED_AT_CONDITIONS", "APPLY_WITH_CONDITIONS"]);
+
+  // A PREFERRED gap out of reach is reported but never decisive.
+  const preferred = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, {
+    requirementOverrides: { req_3: { priority: "PREFERRED", weight: 5 } },
+    matchOverrides: { req_3: { gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE" } },
+    applicationWindowDays: 14,
+  }).result;
+  assert.deepEqual([preferred.applicationWindow.notCloseableInWindowIds, preferred.applicationWindow.effect], [["req_3"], "NONE"]);
+
+  // decide(): the cap removes APPLY_NOW; IMPROVE_FIRST wins; a barrier still decides DO_NOT_APPLY first.
+  const strong = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE).result;
+  const ctx = { eligibility: strong.eligibility, competitiveness: strong.competitiveness, readiness: strong.readiness, screening: strong.screeningAssessment };
+  const windowOf = (effect) => ({ daysRemaining: 10, notCloseableInWindowIds: ["req_2"], decisiveGapIds: ["req_2"], effect });
+  assert.equal(m.decide(ctx), "APPLY_NOW");
+  assert.equal(m.decide({ ...ctx, applicationWindow: windowOf("NONE") }), "APPLY_NOW");
+  assert.equal(m.decide({ ...ctx, applicationWindow: windowOf("CAPPED_AT_CONDITIONS") }), "APPLY_WITH_CONDITIONS");
+  assert.equal(m.decide({ ...ctx, applicationWindow: windowOf("IMPROVE_FIRST") }), "IMPROVE_FIRST");
+  assert.equal(m.decide({ ...ctx, eligibility: { ...ctx.eligibility, status: "INELIGIBLE" }, applicationWindow: windowOf("IMPROVE_FIRST") }), "DO_NOT_APPLY");
+
+  // The effect is re-derived by the grounding check: it cannot be softened.
+  const input = prepare(ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, { applicationWindowDays: 30 });
+  const forged = clone(m.evaluateDecision(input).result);
+  forged.applicationWindow.effect = "NONE";
+  assert.ok(m.findGroundingViolations(forged, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches).includes("applicationWindow:assessment"));
 }
 
 await rm(dir, { recursive: true, force: true });

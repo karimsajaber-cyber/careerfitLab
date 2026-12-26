@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   ArrowUpRight,
+  CalendarClock,
   CircleAlert,
   CircleCheck,
   CircleHelp,
@@ -11,6 +12,7 @@ import {
   Eye,
   FileText,
   Gauge,
+  Hourglass,
   Layers,
   Lightbulb,
   ListChecks,
@@ -37,6 +39,9 @@ const JOB_DESCRIPTION_MIN_CHARS = 80;
 const JOB_DESCRIPTION_MAX_CHARS = 20000;
 const IDEMPOTENCY_STORAGE_KEY = "careerfit.jobAnalysis.idempotency.v1";
 const ICON = { size: 16, strokeWidth: 2, "aria-hidden": true };
+
+// Mirrors APPLICATION_WINDOW_MAX_DAYS in evaluationDecisionContract.ts (the server re-checks it).
+const APPLICATION_WINDOW_MAX_DAYS = 365;
 
 const COPY = {
   en: {
@@ -97,6 +102,12 @@ const COPY = {
     offset: "Offset",
     offsetHint: "Not met as written, but compensated by accepted alternatives or transferable evidence.",
     gapCauseLabel: "Why it falls short",
+    closureLabel: "Can you close it?",
+    windowFit: { WITHIN_WINDOW: "Fits your deadline", TIGHT: "Tight for your deadline", EXCEEDS_WINDOW: "Won't close by your deadline", NOT_CLOSEABLE: "Not closeable" },
+    deadlineLabel: "Application deadline (optional)",
+    deadlineHint: "We compare how long each gap takes to close with the days you have left.",
+    deadlinePast: "That deadline has already passed. Pick a future date or clear it.",
+    deadlineTooFar: "Pick a deadline within the next 365 days, or clear it.",
     claimOnly: "Claim only",
     yearsLine: (work, applied, min) => `Verified ${work} work yrs${applied ? ` + ${applied} applied` : ""} of ${min} required`,
     months: (count) => `${count} mo`,
@@ -165,6 +176,12 @@ const COPY = {
     offset: "معوَّض",
     offsetHint: "غير مستوفى كما هو مكتوب، لكنه معوَّض ببدائل مقبولة أو أدلة قابلة للنقل.",
     gapCauseLabel: "سبب النقص",
+    closureLabel: "هل يمكنك سدّها؟",
+    windowFit: { WITHIN_WINDOW: "ضمن الموعد النهائي", TIGHT: "ضيّق مقارنةً بالموعد", EXCEEDS_WINDOW: "لن تُسدّ قبل الموعد", NOT_CLOSEABLE: "غير قابلة للسدّ" },
+    deadlineLabel: "آخر موعد للتقديم (اختياري)",
+    deadlineHint: "نقارن الوقت اللازم لسدّ كل فجوة بالأيام المتبقية لك.",
+    deadlinePast: "هذا الموعد قد مضى. اختر تاريخاً قادماً أو امسحه.",
+    deadlineTooFar: "اختر موعداً خلال 365 يوماً القادمة، أو امسحه.",
     claimOnly: "ادعاء فقط",
     yearsLine: (work, applied, min) => `الموثّق ${work} سنة عمل${applied ? ` + ${applied} تطبيقية` : ""} من ${min} مطلوبة`,
     months: (count) => `${count} شهر`,
@@ -196,6 +213,7 @@ const REASON_ICONS = {
   HIGH_GAP_LOAD: [TriangleAlert, "warning"],
   CRITICAL_GAP: [CircleX, "negative"],
   NON_BRIDGEABLE_GAP: [CircleX, "negative"],
+  NOT_CLOSEABLE_IN_WINDOW: [Hourglass, "warning"],
   BARRIER_NOT_MET: [CircleX, "negative"],
 };
 
@@ -266,12 +284,23 @@ function createIdempotencyKey() {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
+// Whole days from today (the user's local calendar) to a YYYY-MM-DD deadline:
+// 0 = closes today, negative = already passed, null = no deadline set. The
+// server only ever receives this number, never a date it would need a clock for.
+export function daysUntilDeadline(deadline, today = new Date()) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(deadline ?? "");
+  if (!match) return null;
+  const target = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
+  const start = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+  return Math.round((target - start) / 86_400_000);
+}
+
 // The (posting, language) -> idempotencyKey binding lives in sessionStorage so a
 // page refresh followed by the same submit replays the stored run instead of
 // spending quota again. Only one binding is kept, scoped to the signed-in user,
 // and the posting is stored as a SHA-256 digest, never as text.
-async function fingerprintOf(userId, text, requestLanguage) {
-  const source = `${userId}\u0000${requestLanguage}\u0000${text}`;
+async function fingerprintOf(userId, text, requestLanguage, windowDays = null) {
+  const source = `${userId}\u0000${requestLanguage}\u0000${windowDays ?? ""}\u0000${text}`;
   if (typeof crypto === "undefined" || !crypto.subtle) return source;
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
   return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -651,6 +680,21 @@ function GapCause({ cause, copy }) {
   );
 }
 
+/** Server-derived closure: defensibility, what closes the gap, and time-to-close vs. the deadline. */
+function GapClosure({ closure, copy }) {
+  if (!closure?.text) return null;
+  const fit = closure.windowFit && closure.windowFit !== "NO_WINDOW" ? closure.windowFit : null;
+  return (
+    <p className={`gap-closure${fit ? ` gap-closure--${fit.toLowerCase().replace(/_/g, "-")}` : ""}`} dir="auto">
+      <Hourglass className="gap-closure__icon" size={14} strokeWidth={2.25} aria-hidden="true" />
+      <span>
+        <b>{copy.closureLabel}{fit && <span className="gap-closure__fit">{copy.windowFit[fit]}</span>}</b>
+        {closure.text}
+      </span>
+    </p>
+  );
+}
+
 function ActionPlan({ actionItems, requirementText, language, copy, onViewRequirement }) {
   return (
     <section className="panel" aria-labelledby="actions-title">
@@ -675,6 +719,7 @@ function ActionPlan({ actionItems, requirementText, language, copy, onViewRequir
                     <TierBadge priority={item.priority} language={language} />
                   </div>
                   <GapCause cause={item.gapCause} copy={copy} />
+                  <GapClosure closure={item.closure} copy={copy} />
                   <p className="action-card__text">{item.text}</p>
                   <a className="action-card__link" href={`#${rowAnchor(item.requirementId)}`} onClick={(event) => onViewRequirement(event, item.requirementId)}>
                     <span>{requirementText(item.requirementId)}</span>
@@ -751,6 +796,7 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
               const appliedYears = roundYears(gap?.equivalentAppliedYears ?? match?.equivalentAppliedYears);
               const nextSteps = actions.length > 0 ? actions.map((action) => action.text).filter(Boolean) : match?.gapNote ? [match.gapNote] : [];
               const gapCause = gap?.gapCause ?? actions.find((action) => action.gapCause)?.gapCause ?? null;
+              const closure = gap?.closure ?? actions.find((action) => action.closure)?.closure ?? null;
               return (
                 <tr
                   key={requirement.id}
@@ -784,6 +830,7 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
                   </td>
                   <td data-label={copy.colAction}>
                     <GapCause cause={gapCause} copy={copy} />
+                    <GapClosure closure={closure} copy={copy} />
                     {nextSteps.length > 0 ? (
                       <div className="next-step">
                         {nextSteps.map((text) => (
@@ -876,6 +923,7 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
   const copy = COPY[lang];
   const { user, isAuthReady, requestAuthentication } = useUserAuth();
   const [jobDescription, setJobDescription] = useState("");
+  const [deadline, setDeadline] = useState("");
   const [phase, setPhase] = useState("idle");
   const [result, setResult] = useState(null);
   const [failure, setFailure] = useState(null);
@@ -912,8 +960,8 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
   // One key per (user, posting, language): a retry, double submit or page
   // refresh replays the stored run instead of spending quota. Editing or
   // clearing the posting starts a new run.
-  const idempotencyKeyFor = async (userId, text, requestLanguage) => {
-    const fingerprint = await fingerprintOf(userId, text, requestLanguage);
+  const idempotencyKeyFor = async (userId, text, requestLanguage, windowDays) => {
+    const fingerprint = await fingerprintOf(userId, text, requestLanguage, windowDays);
     const current = idempotency.current ?? readStoredIdempotency();
     if (current?.fingerprint === fingerprint) {
       idempotency.current = current;
@@ -954,6 +1002,15 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
       setInputError(copy.tooLong);
       return;
     }
+    const windowDays = daysUntilDeadline(deadline);
+    if (windowDays !== null && windowDays < 0) {
+      setInputError(copy.deadlinePast);
+      return;
+    }
+    if (windowDays !== null && windowDays > APPLICATION_WINDOW_MAX_DAYS) {
+      setInputError(copy.deadlineTooFar);
+      return;
+    }
 
     const requestId = ++requestSequence.current;
     setInputError("");
@@ -970,11 +1027,11 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
         fail("unauthorized");
         return;
       }
-      const idempotencyKey = await idempotencyKeyFor(sessionData.session.user.id, text, lang);
+      const idempotencyKey = await idempotencyKeyFor(sessionData.session.user.id, text, lang, windowDays);
       if (requestId !== requestSequence.current) return;
       const { data, error } = await userSupabase.functions.invoke("evaluate-job-fit", {
         headers: { Authorization: `Bearer ${sessionData.session.access_token}` },
-        body: { language: lang, jobDescription: text, idempotencyKey },
+        body: { language: lang, jobDescription: text, idempotencyKey, ...(windowDays !== null ? { applicationWindowDays: windowDays } : {}) },
       });
       if (requestId !== requestSequence.current) return;
       if (error || !data?.ok) {
@@ -1060,6 +1117,18 @@ export default function JobAnalysis({ language = "ar", onLanguageChange }) {
               <span className="length-meter__state">{lengthState === "ready" && <CircleCheck size={14} aria-hidden="true" />}{lengthText}</span>
               <span className="length-meter__count">{copy.chars(trimmedLength)}</span>
             </div>
+          </div>
+          <div className="deadline-field">
+            <label htmlFor={`${textareaId}-deadline`}><CalendarClock size={15} aria-hidden="true" />{copy.deadlineLabel}</label>
+            <input
+              id={`${textareaId}-deadline`}
+              type="date"
+              value={deadline}
+              onChange={(event) => { setDeadline(event.target.value); if (inputError) setInputError(""); }}
+              disabled={isLoading}
+              aria-describedby={`${textareaId}-deadline-hint`}
+            />
+            <p id={`${textareaId}-deadline-hint`}>{copy.deadlineHint}</p>
           </div>
           {inputError && <p className="field-error" role="alert"><CircleAlert size={15} aria-hidden="true" />{inputError}</p>}
 

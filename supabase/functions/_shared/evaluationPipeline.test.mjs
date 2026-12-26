@@ -457,6 +457,39 @@ async function assertRejectedEarly(label, scenario, body, { stage = "request", r
   const formed = await run(EN, { body: replayBody(EN, first, { extra: { applicationForm: { knockoutRequirementIds: ["req_2"] } } }) });
   assert.equal(formed.outcome.ok, true);
   assert.equal(formed.outcome.result.screeningAssessment.applicationFormKnown, true);
+
+  // The application window is checked before any quota or AI: an invalid one costs nothing.
+  for (const [days, code] of [[-1, "out_of_range"], [366, "out_of_range"], [2.5, "wrong_type"], ["30", "wrong_type"]]) {
+    await assertRejectedEarly(`application window ${JSON.stringify(days)}`, EN, requestBody(EN, { applicationWindowDays: days }), { code });
+  }
+  // Without a window, closure is estimated but not compared to one.
+  assert.deepEqual(first.result.applicationWindow, { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" });
+  assert.ok(first.result.gapAnalysis.every((entry) => entry.closure.windowFit === "NO_WINDOW" || entry.closure.windowFit === "NOT_CLOSEABLE"));
+  // A window reaches Cycle 3 unchanged (signed replay: zero AI calls) and is part of the run's identity:
+  // the same request with another window is a different run, never a replay of the first.
+  const windowStore = createStore();
+  const windowed = await run(EN, { store: windowStore, body: replayBody(EN, first, { extra: { applicationWindowDays: 30 } }) });
+  assert.equal(windowed.outcome.ok, true, JSON.stringify(windowed.outcome));
+  assert.equal(windowed.outcome.result.applicationWindow.daysRemaining, 30);
+  // req_2 (3+ years, MANDATORY, 1 year short, nothing argues for it) cannot close in 30 days: the window decides.
+  assert.equal(first.result.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.deepEqual([windowed.outcome.result.applicationWindow.effect, windowed.outcome.result.decision.decision], ["IMPROVE_FIRST", "IMPROVE_FIRST"]);
+  const direct = m.evaluateDecision({
+    language: EN.job.language,
+    jobDescription: EN.job.jobDescription,
+    requirementParseResult: first.requirementParseResult,
+    profile: m.readStoredProfile(EN.candidate.storedProfile, []),
+    evidence: first.candidateEvidence.evidence,
+    matches: first.candidateEvidence.matches,
+    applicationWindowDays: 30,
+  });
+  assert.deepEqual(windowed.outcome.result, direct.result);
+  const otherWindow = await run(EN, { store: windowStore, body: replayBody(EN, first, { extra: { applicationWindowDays: 7 } }) });
+  assert.equal(otherWindow.outcome.idempotentReplay, false);
+  assert.equal(otherWindow.outcome.result.applicationWindow.daysRemaining, 7);
+  assert.equal(windowStore.runs.size, 2);
+  const parts = { userId: "u", jobDescriptionSha256: "j", language: "en", profileSha256: "p", applicationForm: null, replayedRequirementsSha256: null, replayedEvidenceSha256: null, idempotencyKey: null };
+  assert.notEqual(await m.jobEvaluationRequestKey({ ...parts, applicationWindowDays: null }), await m.jobEvaluationRequestKey({ ...parts, applicationWindowDays: 30 }));
 }
 
 // ---------------------------------------------------------------------------

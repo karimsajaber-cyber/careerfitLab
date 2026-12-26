@@ -27,6 +27,12 @@
 // - Screening is risk, never rejection: it ignores DISQUALIFIERs (Eligibility
 //   owns them), never produces DO_NOT_APPLY, and an at-risk or unresolved likely
 //   knockout blocks APPLY_NOW.
+// - A gap's cause, its defensibility, and its closure are separate: closure
+//   says what closes it (profile update, learning, a credential, time in a
+//   role, or nothing), a PROVISIONAL time estimate, and whether that fits the
+//   caller's application window. With a window, a MANDATORY gap that cannot
+//   close in time lowers the decision (IMPROVE_FIRST if nothing argues for it,
+//   else at most APPLY_WITH_CONDITIONS); it never produces DO_NOT_APPLY.
 // - Strengths cite only substantiated evidence the match cited. Action items,
 //   gap analysis, reasons, and linked evidence cite only real requirement and
 //   evidence ids, and carry the Cycle 2 gapNote verbatim: no generic advice.
@@ -54,9 +60,12 @@ import {
 } from "./evidenceMatchingContract.ts";
 import {
   ActionItemKind,
+  APPLICATION_WINDOW_MAX_DAYS,
   ApplicationFormInput,
+  ApplicationWindowAssessment,
   Compensation,
   CompensationBasis,
+  CompensationTolerance,
   CompetitivenessBand,
   CompetitivenessDimension,
   Decision,
@@ -73,6 +82,9 @@ import {
   EvaluationOutcome,
   ExperienceGapCause,
   ExplainableDecision,
+  GapClosure,
+  GapClosurePath,
+  GapDefensibility,
   FitBand,
   FitDimension,
   GapAnalysisEntry,
@@ -86,6 +98,7 @@ import {
   ScreeningUnknownReason,
   TransferabilityBasis,
   TransferabilityNote,
+  WindowFit,
 } from "./evaluationDecisionContract.ts";
 
 export type EvaluationDecisionInput = {
@@ -101,6 +114,12 @@ export type EvaluationDecisionInput = {
   matches: unknown;
   /** Optional: what the application form screens on. Absent / null -> screening UNKNOWN. */
   applicationForm?: unknown;
+  /**
+   * Optional: whole days left before the posting closes (0 = closes today).
+   * Absent / null -> closure is estimated but not compared to a window. The
+   * caller computes it; this module has no clock.
+   */
+  applicationWindowDays?: unknown;
 };
 
 /** A requirement joined with its single validated match and the evidence it cites. */
@@ -177,6 +196,13 @@ function validateApplicationForm(
   return { ok: true, value: { knockoutRequirementIds: [...(ids as string[])] } };
 }
 
+function validateApplicationWindow(value: unknown): { ok: true; value: number | null } | { ok: false; errors: EvaluationInputError[] } {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== "number" || !Number.isInteger(value)) return { ok: false, errors: [{ path: "applicationWindowDays", code: "wrong_type" }] };
+  if (value < 0 || value > APPLICATION_WINDOW_MAX_DAYS) return { ok: false, errors: [{ path: "applicationWindowDays", code: "out_of_range" }] };
+  return { ok: true, value };
+}
+
 type ValidatedInput = {
   language: EvaluationLanguage;
   asOf: string;
@@ -184,6 +210,7 @@ type ValidatedInput = {
   evidence: CandidateEvidenceItem[];
   matches: RequirementMatchItem[];
   applicationForm: ApplicationFormInput | null;
+  applicationWindowDays: number | null;
 };
 
 function validateInput(input: EvaluationDecisionInput): { ok: true; value: ValidatedInput } | Extract<EvaluationOutcome, { ok: false }> {
@@ -212,6 +239,9 @@ function validateInput(input: EvaluationDecisionInput): { ok: true; value: Valid
   const form = validateApplicationForm(input.applicationForm, new Set(parsed.value.requirements.map((requirement) => requirement.id)));
   if (!form.ok) return { ok: false, reason: "invalid_application_form", errors: form.errors };
 
+  const window = validateApplicationWindow(input.applicationWindowDays);
+  if (!window.ok) return { ok: false, reason: "invalid_application_window", errors: window.errors };
+
   return {
     ok: true,
     value: {
@@ -221,6 +251,7 @@ function validateInput(input: EvaluationDecisionInput): { ok: true; value: Valid
       evidence: evidence.value.evidence,
       matches: matches.value.matches,
       applicationForm: form.value,
+      applicationWindowDays: window.value,
     },
   };
 }
@@ -287,11 +318,35 @@ export function fulfillmentDegree(entry: AssessedRequirement): number {
 }
 
 /**
+ * The years shortfall left after compensation, and the shortfall this posting
+ * tolerates (PROVISIONAL, context-aware; replaces v1's fixed 75% share): a
+ * share of minYears by priority, widened when the posting states an accepted
+ * alternative, then clamped to an absolute floor and cap in years. Null for a
+ * barrier or a requirement without stated years.
+ */
+export function compensationTolerance(entry: AssessedRequirement): CompensationTolerance | null {
+  const { requirement } = entry;
+  const experience = requirement.experience;
+  const years = compensationYears(entry);
+  if (!experience || years === null || requirement.priority === "DISQUALIFIER") return null;
+  const T = P.compensationShortfallTolerance;
+  const postingStatesAlternative = requirement.acceptedAlternatives.length > 0;
+  const share = T.share[requirement.priority] + (postingStatesAlternative ? T.postingAlternativeShare : 0);
+  const allowed = Math.max(T.minYearsShort, Math.min(T.maxYearsShort[requirement.priority], experience.minYears * share));
+  return {
+    shortfallYears: round(Math.max(0, experience.minYears - years)),
+    allowedShortfallYears: round(allowed),
+    postingStatesAlternative,
+  };
+}
+
+/**
  * Whether a gap is offset, and on what basis. Only PARTIALLY_MET non-barrier
  * gaps graded COMPENSABLE / TRANSFERABLE with enough proof (policy) qualify;
- * then years requirements must clear the PROVISIONAL compensation share of
- * minYears, and qualification requirements need an alternative the posting
- * states. An offset gap is still unmet: the match status is never changed.
+ * then a years requirement's shortfall must be within the tolerance this
+ * posting allows (compensationTolerance), and qualification requirements need
+ * an alternative the posting states. An offset gap is still unmet: the match
+ * status is never changed.
  */
 export function compensationFor(entry: AssessedRequirement, language: EvaluationLanguage): Compensation | null {
   const { requirement, match } = entry;
@@ -305,9 +360,11 @@ export function compensationFor(entry: AssessedRequirement, language: Evaluation
   const alternative = match.acceptedAlternativeSnippet;
   let basis: CompensationBasis;
   let years: number | null = null;
+  let tolerance: CompensationTolerance | null = null;
   if (requirement.experience) {
     years = compensationYears(entry);
-    if (years === null || years < requirement.experience.minYears * P.compensationMinYearsShare) return null;
+    tolerance = compensationTolerance(entry);
+    if (years === null || !tolerance || tolerance.shortfallYears > tolerance.allowedShortfallYears) return null;
     basis = alternative !== null ? "POSTING_ALTERNATIVE" : "APPLIED_EXPERIENCE";
   } else if (requirement.qualification) {
     // A degree or certificate is not offset by projects unless the posting says so.
@@ -322,7 +379,8 @@ export function compensationFor(entry: AssessedRequirement, language: Evaluation
     evidenceIds: proof.map((item) => item.id),
     acceptedAlternativeSnippet: alternative,
     effectiveYears: years,
-    text: compensationText(language, basis, requirement, years, alternative, experienceGapCause(entry, language)),
+    tolerance,
+    text: compensationText(language, basis, requirement, years, tolerance, alternative, experienceGapCause(entry, language)),
   };
 }
 
@@ -400,11 +458,11 @@ export function experienceGapCause(entry: AssessedRequirement, language: Evaluat
     evidenceIds: ids(work),
     text: domain !== null
       ? ar
-        ? `${covers}، لكن خبرة العمل لا تذكر ${quote(language, domain)} صراحةً. اذكر ${quote(language, domain)} في وصف ذلك الدور.`
-        : `${covers}, but the work entry doesn't name ${quote(language, domain)} explicitly. Name ${quote(language, domain)} in that role's description.`
+        ? `${covers}، لكن خبرة العمل لا تذكر ${quote(language, domain)} صراحةً. إن كان ذلك الدور يشمل ${quote(language, domain)} فعلاً، فاذكره في وصفه.`
+        : `${covers}, but the work entry doesn't name ${quote(language, domain)} explicitly. If that role really involved ${quote(language, domain)}, say so in its description.`
       : ar
-        ? `${covers}، لكن خبرة العمل لا توضّح أنها في المجال المطلوب. وضّح صلة ذلك الدور به.`
-        : `${covers}, but the work entry doesn't show this work was in the area the posting asks for. Describe how that role relates to it.`,
+        ? `${covers}، لكن خبرة العمل لا توضّح أنها في المجال المطلوب. إن كانت كذلك فعلاً، فوضّح صلة ذلك الدور به.`
+        : `${covers}, but the work entry doesn't show this work was in the area the posting asks for. If it was, describe how that role relates to it.`,
   };
 }
 
@@ -413,6 +471,7 @@ function compensationText(
   basis: CompensationBasis,
   requirement: JobRequirement,
   years: number | null,
+  tolerance: CompensationTolerance | null,
   alternative: string | null,
   cause: ExperienceGapCause | null,
 ): string {
@@ -423,17 +482,17 @@ function compensationText(
     if (cause.code === "WORK_DOMAIN_NOT_NAMED") {
       return language === "ar"
         ? `${cause.text} مشاريعك المذكورة تدعم ذلك، فوضّحه في طلبك.`
-        : `${cause.text} Your cited projects back it up, so say so in your application.`;
+        : `${cause.text} Your cited projects back it up; point to them in your application.`;
     }
     return language === "ar"
       ? `${cause.text} مشاريعك وخبرتك التطبيقية تعوّض جزئياً نقص سنوات الخبرة الرسمية، لكن الشرط نفسه غير مستوفى؛ وضّح ذلك في طلبك.`
       : `${cause.text} Your applied projects and hands-on experience offset, but do not meet, the formal years required; make that case in your application.`;
   }
-  const yearsPart = years === null || !requirement.experience
+  const yearsPart = years === null || !requirement.experience || !tolerance
     ? ""
     : language === "ar"
-      ? ` (${years} من ${requirement.experience.minYears} سنوات محتسبة للتعويض وفق سياسة مبدئية)`
-      : ` (${years} of ${requirement.experience.minYears} years credited for compensation under a provisional policy)`;
+      ? ` (${years} من ${requirement.experience.minYears} سنوات محتسبة للتعويض؛ النقص ${tolerance.shortfallYears} سنة ضمن الحد المقبول لهذا الشرط وهو ${tolerance.allowedShortfallYears} سنة، وفق سياسة مبدئية)`
+      : ` (${years} of ${requirement.experience.minYears} years credited for compensation; ${tolerance.shortfallYears} years short, within the ${tolerance.allowedShortfallYears}-year tolerance for this requirement under a provisional policy)`;
   if (language === "ar") {
     switch (basis) {
       case "POSTING_ALTERNATIVE": return `الإعلان يقبل بديلاً عن ${req}: ${quote(language, alternative!)}، وأدلتك تقترب منه دون أن تستوفيه كاملاً${yearsPart}.`;
@@ -446,6 +505,143 @@ function compensationText(
     case "APPLIED_EXPERIENCE": return `Your applied projects and hands-on experience offset, but do not meet, the formal years required by ${req}${yearsPart}.`;
     case "TRANSFERABLE_EVIDENCE": return `Your evidence from another context offsets ${req}, but the requirement itself is not met as written.`;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Gap closure: the cause says WHY a gap exists; closure says whether it can be
+// defended today, what closes it (and whether learning can), how long that
+// takes, and whether that fits the days left to apply. Validated inputs only.
+// ---------------------------------------------------------------------------
+const DAYS_PER_YEAR = 365;
+
+type ClosureRoute = { path: GapClosurePath; days: readonly [number, number] | null; shortYears: number | null };
+
+function closureRoute(entry: AssessedRequirement): ClosureRoute {
+  const { requirement, match } = entry;
+  const C = P.closureDays;
+  const route = (path: GapClosurePath, days: readonly [number, number] | null, shortYears: number | null = null): ClosureRoute => ({ path, days, shortYears });
+  // Not stated is missing information, not a missing capability.
+  if (match.status === "UNKNOWN") return route("PROFILE_UPDATE", C.PROFILE_UPDATE);
+  if (isDisqualifier(requirement)) {
+    // A proven-missing barrier is final; a partly shown one is a condition to confirm.
+    return match.status === "MISSING" ? route("NOT_CLOSEABLE", null) : route("PROFILE_UPDATE", C.PROFILE_UPDATE);
+  }
+  if (requirement.experience) {
+    // The years may already be there, only unstated: dates or the domain missing from the entry.
+    const cause = experienceGapCause(entry, "en");
+    if (cause?.code === "WORK_UNDATED" || cause?.code === "WORK_DOMAIN_NOT_NAMED") return route("PROFILE_UPDATE", C.PROFILE_UPDATE);
+    const shortYears = round(Math.max(0, requirement.experience.minYears - (fulfilledYears(entry) ?? 0)), 2);
+    if (shortYears === 0) return route("PROFILE_UPDATE", C.PROFILE_UPDATE);
+    // Calendar time in such a role: study cannot compress it.
+    const days = Math.ceil(shortYears * DAYS_PER_YEAR);
+    return route("EXPERIENCE_TIME", [days, days], shortYears);
+  }
+  if (requirement.qualification) return route("CREDENTIAL", C.CREDENTIAL[requirement.qualification.level]);
+  // A personal circumstance (location, authorization) or a gap Cycle 2 judged not closable before applying.
+  if (match.gapResolution === "NON_BRIDGEABLE" || requirement.expectedEvidence === "self_declaration") return route("NOT_CLOSEABLE", null);
+  // Claimed but never shown in use: describing a real use closes it.
+  if (match.status === "PARTIALLY_MET" && entry.cited.length > 0 && proofOf(entry).length === 0) return route("PROFILE_UPDATE", C.PROFILE_UPDATE);
+  if (requirement.category === "language" || requirement.expectedEvidence === "language_proficiency") return route("SKILL_BUILDING", C.LANGUAGE);
+  return route("SKILL_BUILDING", C.SKILL_BUILDING[match.gapSeverity === "NONE" ? "MINOR" : match.gapSeverity]);
+}
+
+function gapDefensibility(entry: AssessedRequirement, compensated: boolean): GapDefensibility {
+  if (compensated) return "DEFENSIBLE";
+  if (isDisqualifier(entry.requirement)) return "NOT_DEFENSIBLE";
+  const resolution = entry.match.gapResolution;
+  return (resolution === "COMPENSABLE" || resolution === "TRANSFERABLE") && proofOf(entry).length > 0 ? "ARGUABLE" : "NOT_DEFENSIBLE";
+}
+
+function windowFitOf(days: readonly [number, number] | null, windowDays: number | null): WindowFit {
+  if (!days) return "NOT_CLOSEABLE";
+  if (windowDays === null) return "NO_WINDOW";
+  if (days[1] <= windowDays) return "WITHIN_WINDOW";
+  if (days[0] <= windowDays) return "TIGHT";
+  return "EXCEEDS_WINDOW";
+}
+
+function closureText(language: EvaluationLanguage, defensibility: GapDefensibility, route: ClosureRoute, fit: WindowFit, windowDays: number | null): string {
+  const ar = language === "ar";
+  const days = route.days;
+  const span = !days ? "" : days[0] === days[1] ? (ar ? `${days[0]} يوماً` : `${days[0]} days`) : ar ? `${days[0]}–${days[1]} يوماً` : `${days[0]}–${days[1]} days`;
+  const defend = {
+    DEFENSIBLE: ar ? "يمكنك الدفاع عن هذه الفجوة الآن: أدلتك المذكورة تعوّضها." : "You can defend this gap now: your cited evidence offsets it.",
+    ARGUABLE: ar ? "لديك أدلة قريبة يمكنك ذكرها، لكنها لا تكفي لتغطية هذا الشرط." : "You have related evidence you can raise, but it does not carry this requirement.",
+    NOT_DEFENSIBLE: ar ? "لا شيء في ملفك يدعم هذه النقطة بعد." : "Nothing in your profile argues for this yet.",
+  }[defensibility];
+  let close = "";
+  switch (route.path) {
+    case "PROFILE_UPDATE":
+      close = ar ? `إن كان ذلك صحيحاً، فذِكره في ملفك يسدّ الفجوة سريعاً (خلال ${days![1]} يوم تقريباً).` : `If it is true, stating it in your profile closes this quickly (within about ${days![1]} days).`;
+      break;
+    case "SKILL_BUILDING":
+      close = ar ? `يمكن تعلّمها: نحو ${span} من العمل المركّز لاكتسابها وإظهارها.` : `Learnable: about ${span} of focused work to learn it and show it.`;
+      break;
+    case "CREDENTIAL":
+      close = ar ? `لا يسدّها إلا الحصول على المؤهل نفسه: نحو ${span}.` : `Only obtaining the credential closes this: about ${span}.`;
+      break;
+    case "EXPERIENCE_TIME":
+      close = ar ? `لا يسدّها التعلّم: تحتاج نحو ${route.shortYears} سنة إضافية من العمل الموثّق (${span}).` : `Study can't close this: it needs about ${route.shortYears} more years of verified work (${span}).`;
+      break;
+    case "NOT_CLOSEABLE":
+      close = ar ? "لا يمكن سدّها واقعياً بالتعلّم أو بتحديث الملف." : "This can't realistically be closed by learning or a profile update.";
+      break;
+  }
+  const fitText = windowDays === null || fit === "NO_WINDOW" || fit === "NOT_CLOSEABLE"
+    ? ""
+    : {
+      WITHIN_WINDOW: ar ? `وهذا يناسب ${windowDays} يوماً المتبقية للتقديم.` : `That fits the ${windowDays} days left to apply.`,
+      TIGHT: ar ? `وهذا ضيّق مقارنةً بـ ${windowDays} يوماً المتبقية للتقديم.` : `That is tight for the ${windowDays} days left to apply.`,
+      EXCEEDS_WINDOW: ar ? `وهذا يتجاوز ${windowDays} يوماً المتبقية للتقديم.` : `That does not fit the ${windowDays} days left to apply.`,
+    }[fit];
+  return [defend, close, fitText].filter(Boolean).join(" ");
+}
+
+/**
+ * Defensibility, closure path, and time-to-close vs. the application window of
+ * one gap. Exported: pure and re-run by the grounding check.
+ */
+export function gapClosure(
+  entry: AssessedRequirement,
+  compensated: boolean,
+  applicationWindowDays: number | null,
+  language: EvaluationLanguage,
+): GapClosure {
+  const route = closureRoute(entry);
+  const defensibility = gapDefensibility(entry, compensated);
+  const windowFit = windowFitOf(route.days, applicationWindowDays);
+  return {
+    defensibility,
+    path: route.path,
+    learnable: route.path === "SKILL_BUILDING" || route.path === "CREDENTIAL",
+    estimatedDays: route.days ? { min: route.days[0], max: route.days[1] } : null,
+    windowFit,
+    text: closureText(language, defensibility, route, windowFit, applicationWindowDays),
+  };
+}
+
+/**
+ * Gaps that matter (uncompensated, non-barrier, MODERATE / CRITICAL) and cannot
+ * close in the window, and what that does to the decision. Decisive gaps are
+ * the MANDATORY ones: one that nothing argues for (NOT_DEFENSIBLE) means
+ * IMPROVE_FIRST; if every decisive gap is ARGUABLE the decision is capped at
+ * APPLY_WITH_CONDITIONS. No window, or nothing decisive out of reach: NONE.
+ */
+export function assessApplicationWindow(gapAnalysis: readonly GapAnalysisEntry[], applicationWindowDays: number | null): ApplicationWindowAssessment {
+  if (applicationWindowDays === null) return { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" };
+  const late = gapAnalysis.filter((entry) =>
+    entry.priority !== "DISQUALIFIER" && !entry.compensated &&
+    (entry.gapSeverity === "MODERATE" || entry.gapSeverity === "CRITICAL") &&
+    (entry.closure?.windowFit === "EXCEEDS_WINDOW" || entry.closure?.windowFit === "NOT_CLOSEABLE"));
+  const decisive = late.filter((entry) => entry.priority === "MANDATORY");
+  return {
+    daysRemaining: applicationWindowDays,
+    notCloseableInWindowIds: late.map((entry) => entry.requirementId),
+    decisiveGapIds: decisive.map((entry) => entry.requirementId),
+    effect: !decisive.length
+      ? "NONE"
+      : decisive.some((entry) => entry.closure?.defensibility === "NOT_DEFENSIBLE") ? "IMPROVE_FIRST" : "CAPPED_AT_CONDITIONS",
+  };
 }
 
 /** Strength of the cited proof relative to what the requirement asks for (0–1). */
@@ -739,6 +935,8 @@ type DecisionContext = {
   competitiveness: CompetitivenessDimension;
   readiness: ReadinessDimension;
   screening: ScreeningAssessment;
+  /** Optional: absent (or effect NONE) leaves the decision exactly as without a window. */
+  applicationWindow?: ApplicationWindowAssessment;
 };
 
 /**
@@ -749,14 +947,21 @@ type DecisionContext = {
  *   SIGNIFICANT_GAPS), never merely because a gap is MANDATORY.
  * - APPLY_NOW needs everything explicit: eligible, READY_NOW, competitive, no
  *   compensated MANDATORY gap, and no at-risk or unresolved likely knockout.
+ * - Gap-closure feasibility (only with a window): a MANDATORY gap that cannot
+ *   close before the posting does -> IMPROVE_FIRST when nothing argues for it,
+ *   otherwise at most APPLY_WITH_CONDITIONS (assessApplicationWindow). It can
+ *   only lower the decision, and never to DO_NOT_APPLY.
  * - Otherwise APPLY_WITH_CONDITIONS (unresolved conditions, compensated gaps,
  *   screening risk, targeted gaps).
  */
-export function decide({ eligibility, competitiveness, readiness, screening }: DecisionContext): Decision {
+export function decide({ eligibility, competitiveness, readiness, screening, applicationWindow }: DecisionContext): Decision {
   if (eligibility.status === "INELIGIBLE") return "DO_NOT_APPLY";
   if (readiness.status === "SIGNIFICANT_GAPS" || competitiveness.band === "WEAK" || readiness.criticalGapIds.length > 0) return "IMPROVE_FIRST";
+  const windowEffect = applicationWindow?.effect ?? "NONE";
+  if (windowEffect === "IMPROVE_FIRST") return "IMPROVE_FIRST";
   const screeningClear = screening.riskRequirementIds.length === 0 && screening.unresolvedRequirementIds.length === 0;
   if (
+    windowEffect === "NONE" &&
     eligibility.status === "ELIGIBLE" &&
     readiness.status === "READY_NOW" &&
     readiness.compensatedMandatoryGapIds.length === 0 &&
@@ -809,6 +1014,7 @@ export function buildActionItems(
   eligibility: EligibilityDimension,
   competitiveness: CompetitivenessDimension,
   language: EvaluationLanguage,
+  applicationWindowDays: number | null = null,
 ): DecisionActionItem[] {
   const blocking = new Set(eligibility.blockingRequirementIds);
   const compensated = new Set(competitiveness.compensations.map((item) => item.requirementId));
@@ -832,6 +1038,7 @@ export function buildActionItems(
             : "CLOSE_GAP";
     const label = STATUS_LABEL[language][isCompensated ? "COMPENSATED" : status];
     const gapCause = experienceGapCause(entry, language);
+    const closure = gapClosure(entry, isCompensated, applicationWindowDays, language);
     return {
       requirementId: entry.requirement.id,
       status,
@@ -844,15 +1051,22 @@ export function buildActionItems(
       gapNote,
       linkedEvidenceIds: [...entry.match.matchedEvidenceIds],
       ...(gapCause ? { gapCause } : {}),
+      closure,
       text: `${quote(language, entry.requirement.text)} (${label}): ${gapNote}`,
     };
   });
 }
 
-function buildGapAnalysis(all: readonly Assessed[], competitiveness: CompetitivenessDimension, language: EvaluationLanguage): GapAnalysisEntry[] {
+function buildGapAnalysis(
+  all: readonly Assessed[],
+  competitiveness: CompetitivenessDimension,
+  language: EvaluationLanguage,
+  applicationWindowDays: number | null,
+): GapAnalysisEntry[] {
   const compensated = new Set(competitiveness.compensations.map((item) => item.requirementId));
   return all.filter(isGap).map((entry) => {
     const gapCause = experienceGapCause(entry, language);
+    const closure = gapClosure(entry, compensated.has(entry.requirement.id), applicationWindowDays, language);
     return {
       requirementId: entry.requirement.id,
       priority: entry.requirement.priority,
@@ -871,6 +1085,7 @@ function buildGapAnalysis(all: readonly Assessed[], competitiveness: Competitive
       fulfilledYears: fulfilledYears(entry),
       compensated: compensated.has(entry.requirement.id),
       ...(gapCause ? { gapCause } : {}),
+      closure,
     };
   });
 }
@@ -891,7 +1106,7 @@ function buildLinkedEvidence(all: readonly Assessed[], evidence: readonly Candid
   });
 }
 
-const REASON_TEXT: Record<EvaluationLanguage, Record<DecisionReasonCode, (items: string) => string>> = {
+const REASON_TEXT: Record<EvaluationLanguage, Record<DecisionReasonCode, (items: string, windowDays: number | null) => string>> = {
   en: {
     BARRIER_NOT_MET: (items) => `The posting excludes candidates who do not meet: ${items}.`,
     CONDITION_UNRESOLVED: (items) => `Explicit conditions your profile does not yet confirm: ${items}. This is missing information, not a rejection.`,
@@ -904,6 +1119,7 @@ const REASON_TEXT: Record<EvaluationLanguage, Record<DecisionReasonCode, (items:
     SCREENING_RISK: (items) => `A screening filter may stop the application on: ${items}. This is a risk, not a disqualification.`,
     SCREENING_UNRESOLVED: (items) => `Likely screening questions your profile does not answer yet: ${items}.`,
     TARGETED_GAPS: (items) => `Address these in your application: ${items}.`,
+    NOT_CLOSEABLE_IN_WINDOW: (items, days) => `Gaps that cannot realistically be closed in the ${days} days left to apply: ${items}. Apply on your current evidence, or treat this posting as a longer-term target.`,
     CORE_REQUIREMENTS_PROVEN: (items) => `You meet the core requirements with proven evidence: ${items}.`,
   },
   ar: {
@@ -918,13 +1134,14 @@ const REASON_TEXT: Record<EvaluationLanguage, Record<DecisionReasonCode, (items:
     SCREENING_RISK: (items) => `قد يوقف الفرز الأولي طلبك عند: ${items}. هذا خطر وليس استبعاداً.`,
     SCREENING_UNRESOLVED: (items) => `أسئلة فرز محتملة لا يجيب عنها ملفك بعد: ${items}.`,
     TARGETED_GAPS: (items) => `عالج هذه النقاط في طلبك: ${items}.`,
+    NOT_CLOSEABLE_IN_WINDOW: (items, days) => `فجوات لا يمكن سدّها واقعياً خلال ${days} يوماً المتبقية للتقديم: ${items}. قدّم بأدلتك الحالية، أو اعتبر هذه الوظيفة هدفاً على المدى الأطول.`,
     CORE_REQUIREMENTS_PROVEN: (items) => `تستوفي المتطلبات الأساسية بأدلة مثبتة: ${items}.`,
   },
 };
 
 function buildReasons(
   decision: Decision,
-  context: DecisionContext & { fit: FitDimension },
+  context: DecisionContext & { fit: FitDimension; applicationWindow: ApplicationWindowAssessment },
   all: readonly Assessed[],
   language: EvaluationLanguage,
 ): DecisionReason[] {
@@ -937,10 +1154,10 @@ function buildReasons(
       code,
       requirementIds,
       evidenceIds: evidenceIds ?? unique(requirementIds.flatMap((id) => byId.get(id)!.match.matchedEvidenceIds)),
-      text: REASON_TEXT[language][code](items),
+      text: REASON_TEXT[language][code](items, context.applicationWindow.daysRemaining),
     });
   };
-  const { eligibility, competitiveness, readiness, screening, fit } = context;
+  const { eligibility, competitiveness, readiness, screening, fit, applicationWindow } = context;
 
   if (eligibility.status === "INELIGIBLE") {
     add("BARRIER_NOT_MET", eligibility.blockingRequirementIds);
@@ -949,6 +1166,8 @@ function buildReasons(
   add("CONDITION_UNRESOLVED", eligibility.unresolvedRequirementIds);
   add("CRITICAL_GAP", readiness.criticalGapIds);
   add("NON_BRIDGEABLE_GAP", readiness.nonBridgeableGapIds.filter((id) => !readiness.criticalGapIds.includes(id)));
+  // Only with a window: the same gap is not repeated when Cycle 2 already judged it non-bridgeable.
+  add("NOT_CLOSEABLE_IN_WINDOW", applicationWindow.notCloseableInWindowIds.filter((id) => !readiness.nonBridgeableGapIds.includes(id)));
 
   const compensatedIds = new Set(readiness.compensatedGapIds);
   const openSevere = all
@@ -983,6 +1202,7 @@ function buildHeadline(
   actionItems: readonly DecisionActionItem[],
   requirementsById: ReadonlyMap<string, JobRequirement>,
   language: EvaluationLanguage,
+  applicationWindow: ApplicationWindowAssessment = { daysRemaining: null, notCloseableInWindowIds: [], decisiveGapIds: [], effect: "NONE" },
 ): string {
   const ar = language === "ar";
   const textOf = (id: string) => quote(language, requirementsById.get(id)!.text);
@@ -993,13 +1213,26 @@ function buildHeadline(
       return ar
         ? `لا يُنصح بالتقديم: الإعلان يستبعد من لا يستوفي ${textOf(eligibility.blockingRequirementIds[0])}.`
         : `Do not apply: the posting excludes candidates who do not meet ${textOf(eligibility.blockingRequirementIds[0])}.`;
-    case "IMPROVE_FIRST":
+    case "IMPROVE_FIRST": {
+      const late = applicationWindow.notCloseableInWindowIds.length;
+      // "Improve first" is not honest advice for this posting when the gaps cannot close before it does.
+      if (applicationWindow.daysRemaining !== null && late) {
+        return ar
+          ? `حسّن ملفك أولاً: لا يمكن واقعياً سدّ ${late} من متطلبات الوظيفة خلال ${applicationWindow.daysRemaining} يوماً المتبقية للتقديم، فاعتبر هذه الوظيفة هدفاً على المدى الأطول.`
+          : `Improve first: ${late} of the job's requirements can't realistically be closed in the ${applicationWindow.daysRemaining} days left to apply, so treat this posting as a longer-term target.`;
+      }
       return ar ? `حسّن ملفك أولاً: ${open} من متطلبات الوظيفة تحتاج إلى معالجة قبل التقديم.` : `Improve first: ${open} of the job's requirements need work before you apply.`;
+    }
     case "APPLY_WITH_CONDITIONS":
       if (eligibility.status === "UNRESOLVED_CONDITIONS") {
         return ar
           ? `قدّم بعد التأكد من الشرط: ${textOf(eligibility.unresolvedRequirementIds[0])}.`
           : `Apply once you confirm the condition: ${textOf(eligibility.unresolvedRequirementIds[0])}.`;
+      }
+      if (applicationWindow.effect === "CAPPED_AT_CONDITIONS") {
+        return ar
+          ? `يمكنك التقديم بشروط: لا يمكن سدّ ${textOf(applicationWindow.decisiveGapIds[0])} خلال ${applicationWindow.daysRemaining} يوماً المتبقية، لكن لديك أدلة قريبة؛ اعرضها بصراحة في طلبك.`
+          : `You can apply with conditions: ${textOf(applicationWindow.decisiveGapIds[0])} can't be closed in the ${applicationWindow.daysRemaining} days left, but you have related evidence; present it honestly in your application.`;
       }
       if (readiness.compensatedMandatoryGapIds.length) {
         return ar
@@ -1122,6 +1355,31 @@ export function findGroundingViolations(
       violations.push(`gapCause:${item.requirementId}`);
     }
   }
+  // Closure: re-derived from the same inputs, the compensations, and the window.
+  const windowDays = result.applicationWindow?.daysRemaining ?? null;
+  const compensatedIds = new Set(result.competitiveness.compensations.map((compensation) => compensation.requirementId));
+  for (const item of [...result.gapAnalysis, ...result.decision.actionItems]) {
+    const requirement = requirementsById.get(item.requirementId);
+    const match = matchById.get(item.requirementId);
+    if (!requirement || !match) continue;
+    const cited = match.matchedEvidenceIds.flatMap((id) => evidenceById.get(id) ?? []);
+    const expected = gapClosure({ requirement, match, cited }, compensatedIds.has(item.requirementId), windowDays, result.language);
+    if (JSON.stringify(expected) !== JSON.stringify(item.closure)) violations.push(`closure:${item.requirementId}`);
+  }
+  if (result.applicationWindow) {
+    const gapIds = new Set(result.gapAnalysis.map((entry) => entry.requirementId));
+    for (const id of result.applicationWindow.notCloseableInWindowIds) {
+      if (!gapIds.has(id) || compensatedIds.has(id) || windowDays === null) violations.push(`applicationWindow:${id}`);
+    }
+    // The decision effect is re-derived from the gap analysis: it cannot be forged either way.
+    if (JSON.stringify(assessApplicationWindow(result.gapAnalysis, windowDays)) !== JSON.stringify(result.applicationWindow)) {
+      violations.push("applicationWindow:assessment");
+    }
+  }
+  for (const compensation of result.competitiveness.compensations) {
+    const tolerance = compensation.tolerance;
+    if (tolerance && tolerance.shortfallYears > tolerance.allowedShortfallYears) violations.push(`compensation:${compensation.requirementId}:tolerance`);
+  }
   // Screening never carries a barrier as a knockout check.
   for (const check of result.screeningAssessment.knockoutChecks) {
     if (requirementsById.get(check.requirementId)?.priority === "DISQUALIFIER") violations.push(`screening:${check.requirementId}:barrier`);
@@ -1135,7 +1393,7 @@ export function findGroundingViolations(
 export function evaluateDecision(input: EvaluationDecisionInput): EvaluationOutcome {
   const validated = validateInput(input);
   if (!validated.ok) return validated;
-  const { language, asOf, requirements, evidence, matches, applicationForm } = validated.value;
+  const { language, asOf, requirements, evidence, matches, applicationForm, applicationWindowDays } = validated.value;
 
   const evidenceById = new Map(evidence.map((item) => [item.id, item]));
   const matchById = new Map(matches.map((match) => [match.requirementId, match]));
@@ -1158,13 +1416,15 @@ export function evaluateDecision(input: EvaluationDecisionInput): EvaluationOutc
   const competitiveness = evaluateCompetitiveness(assessed, language);
   const readiness = evaluateReadiness(eligibility, fit, competitiveness, assessed);
   const screeningAssessment = evaluateScreening(all, eligibility, applicationForm, language);
-  const context = { eligibility, competitiveness, readiness, screening: screeningAssessment };
+  const gapAnalysis = buildGapAnalysis(all, competitiveness, language, applicationWindowDays);
+  const applicationWindow = assessApplicationWindow(gapAnalysis, applicationWindowDays);
+  const context = { eligibility, competitiveness, readiness, screening: screeningAssessment, applicationWindow };
   const decision = decide(context);
-  const actionItems = buildActionItems(all, eligibility, competitiveness, language);
+  const actionItems = buildActionItems(all, eligibility, competitiveness, language, applicationWindowDays);
   const explainable: ExplainableDecision = {
     decision,
-    headline: buildHeadline(decision, eligibility, readiness, actionItems, requirementsById, language),
-    reasons: buildReasons(decision, { ...context, fit }, all, language),
+    headline: buildHeadline(decision, eligibility, readiness, actionItems, requirementsById, language, applicationWindow),
+    reasons: buildReasons(decision, { ...context, fit, applicationWindow }, all, language),
     strengths: eligibility.status === "INELIGIBLE" ? [] : buildStrengths(assessed, language),
     actionItems,
   };
@@ -1179,9 +1439,10 @@ export function evaluateDecision(input: EvaluationDecisionInput): EvaluationOutc
     competitiveness,
     readiness,
     screeningAssessment,
-    gapAnalysis: buildGapAnalysis(all, competitiveness, language),
+    gapAnalysis,
     decision: explainable,
     linkedEvidence: buildLinkedEvidence(all, evidence),
+    applicationWindow,
   };
   const violations = findGroundingViolations(result, requirements, evidence, matches);
   if (violations.length) {

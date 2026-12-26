@@ -16,7 +16,8 @@
 //   to this user, this posting, and (for evidence) these requirements and this
 //   profile. Unsigned or altered payloads are rejected before any quota is used.
 // - Idempotency: every request has a deterministic key (user, posting, profile,
-//   language, form, replayed payloads, policy, optional client idempotencyKey).
+//   language, form, application window, replayed payloads, policy, optional
+//   client idempotencyKey).
 //   A completed run for that key is returned as stored: no quota, no AI. An
 //   interrupted run is resumed from its checkpoints: no new charge, and no
 //   completed AI step runs again. A lease token stops two requests from
@@ -64,6 +65,7 @@ import {
 } from "./evidenceMatchingCore.ts";
 import { evaluateDecision } from "./evaluationDecisionCore.ts";
 import {
+  APPLICATION_WINDOW_MAX_DAYS,
   EVALUATION_DECISION_CONTRACT_VERSION,
   EVALUATION_POLICY,
   EvaluationDecisionResult,
@@ -284,6 +286,7 @@ const REQUEST_KEYS = new Set([
   "candidateEvidence",
   "candidateEvidenceSignature",
   "applicationForm",
+  "applicationWindowDays",
   "idempotencyKey",
 ]);
 const CANDIDATE_EVIDENCE_KEYS = ["evidence", "matches"];
@@ -294,6 +297,8 @@ type ParsedRequest = {
   requirementParseResult: { payload: unknown; signature: unknown } | null;
   candidateEvidence: { payload: { evidence: unknown; matches: unknown }; signature: unknown } | null;
   applicationForm: unknown;
+  /** Whole days until the posting closes, computed by the client; null when not given. */
+  applicationWindowDays: number | null;
   idempotencyKey: string | null;
 };
 
@@ -308,6 +313,12 @@ export function parseJobEvaluationRequest(body: unknown, serverMonth: string): {
   const present = (value: unknown) => value !== undefined && value !== null;
   if (present(body.idempotencyKey) && (typeof body.idempotencyKey !== "string" || !IDEMPOTENCY_KEY_PATTERN.test(body.idempotencyKey))) {
     errors.push({ path: "idempotencyKey", code: "invalid_format" });
+  }
+  // Checked here, before any AI call: an invalid window must never cost quota.
+  if (present(body.applicationWindowDays)) {
+    const days = body.applicationWindowDays;
+    if (typeof days !== "number" || !Number.isInteger(days)) errors.push({ path: "applicationWindowDays", code: "wrong_type" });
+    else if (days < 0 || days > APPLICATION_WINDOW_MAX_DAYS) errors.push({ path: "applicationWindowDays", code: "out_of_range" });
   }
 
   const hasRequirements = present(body.requirementParseResult);
@@ -341,6 +352,7 @@ export function parseJobEvaluationRequest(body: unknown, serverMonth: string): {
       requirementParseResult: hasRequirements ? { payload: body.requirementParseResult, signature: body.requirementParseResultSignature } : null,
       candidateEvidence,
       applicationForm: body.applicationForm ?? null,
+      applicationWindowDays: present(body.applicationWindowDays) ? (body.applicationWindowDays as number) : null,
       idempotencyKey: present(body.idempotencyKey) ? (body.idempotencyKey as string) : null,
     },
   };
@@ -358,6 +370,7 @@ export async function jobEvaluationRequestKey(parts: {
   language: JobEvaluationLanguage;
   profileSha256: string;
   applicationForm: unknown;
+  applicationWindowDays: number | null;
   replayedRequirementsSha256: string | null;
   replayedEvidenceSha256: string | null;
   idempotencyKey: string | null;
@@ -500,6 +513,7 @@ export async function runJobEvaluationForUser(
     language,
     profileSha256,
     applicationForm,
+    applicationWindowDays: request.value.applicationWindowDays,
     replayedRequirementsSha256: replayedRequirements ? await canonicalSha256(replayedRequirements) : null,
     replayedEvidenceSha256: replayedEvidence ? await canonicalSha256(replayedEvidence) : null,
     idempotencyKey: request.value.idempotencyKey,
@@ -689,6 +703,7 @@ export async function runJobEvaluationForUser(
     evidence: candidateEvidence.evidence,
     matches: candidateEvidence.matches,
     applicationForm,
+    applicationWindowDays: request.value.applicationWindowDays,
   });
   if (!evaluated.ok) {
     // applicationForm is the only input not checked above, so its errors are the caller's.

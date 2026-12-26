@@ -29,6 +29,7 @@
 import type {
   ExperienceType,
   ExpectedEvidenceType,
+  QualificationLevel,
   RequirementPriority,
 } from "./jobRequirementContract.ts";
 import type {
@@ -117,7 +118,23 @@ export type Compensation = {
    * only; it never counts as fulfilling minYears.
    */
   effectiveYears: number | null;
+  /** For years requirements: the shortfall and the tolerance it was judged against, else null. Absent in older results. */
+  tolerance?: CompensationTolerance | null;
   text: string;
+};
+
+/**
+ * Why a years shortfall was accepted as offset. The tolerance depends only on
+ * what the posting says (priority, minYears, a stated alternative): no sector
+ * or employer norms are assumed beyond the posting text.
+ */
+export type CompensationTolerance = {
+  /** minYears minus compensation years, never negative. */
+  shortfallYears: number;
+  /** Largest shortfall tolerated for this requirement. */
+  allowedShortfallYears: number;
+  /** True when the posting itself states an accepted alternative for this requirement (widens the tolerance). */
+  postingStatesAlternative: boolean;
 };
 
 export type CompetitivenessDimension = {
@@ -226,6 +243,80 @@ export type ExperienceGapCause = {
   text: string;
 };
 
+/**
+ * The cause (gapCause) says WHY a gap exists. Closure answers two separate
+ * questions about it, also from validated inputs only (no AI text):
+ *
+ * Defensibility — can the candidate argue the gap today with existing proof?
+ *   DEFENSIBLE     — an approved compensation offsets it;
+ *   ARGUABLE       — Cycle 2 graded it TRANSFERABLE / COMPENSABLE with
+ *                    substantiated evidence, but it falls short of the
+ *                    compensation policy: worth raising, it won't carry it;
+ *   NOT_DEFENSIBLE — nothing in the profile argues for it yet.
+ *
+ * Closure path — what actually closes it, which decides whether it can be
+ * learned at all:
+ *   PROFILE_UPDATE  — information to state (dates, the domain, a condition,
+ *                     a described use): only if it is true;
+ *   SKILL_BUILDING  — a skill, tool, or language to learn and show (learnable);
+ *   CREDENTIAL      — a certificate / license / degree to obtain (learnable, slow);
+ *   EXPERIENCE_TIME — missing years: only time in such a role closes it;
+ *                     study cannot compress it (not learnable);
+ *   NOT_CLOSEABLE   — a proven barrier, a personal circumstance, or a gap
+ *                     Cycle 2 graded NON_BRIDGEABLE.
+ */
+export const GAP_DEFENSIBILITIES = ["DEFENSIBLE", "ARGUABLE", "NOT_DEFENSIBLE"] as const;
+export type GapDefensibility = (typeof GAP_DEFENSIBILITIES)[number];
+
+export const GAP_CLOSURE_PATHS = ["PROFILE_UPDATE", "SKILL_BUILDING", "CREDENTIAL", "EXPERIENCE_TIME", "NOT_CLOSEABLE"] as const;
+export type GapClosurePath = (typeof GAP_CLOSURE_PATHS)[number];
+
+/**
+ * Estimated closing time against the days left to apply:
+ * WITHIN_WINDOW — even the slow estimate fits; TIGHT — only the fast one does;
+ * EXCEEDS_WINDOW — not even the fast one does; NOT_CLOSEABLE — no estimate;
+ * NO_WINDOW — the caller gave no application window.
+ */
+export const WINDOW_FITS = ["WITHIN_WINDOW", "TIGHT", "EXCEEDS_WINDOW", "NOT_CLOSEABLE", "NO_WINDOW"] as const;
+export type WindowFit = (typeof WINDOW_FITS)[number];
+
+export type GapClosure = {
+  defensibility: GapDefensibility;
+  path: GapClosurePath;
+  /** SKILL_BUILDING and CREDENTIAL only: closeable by learning, given time. */
+  learnable: boolean;
+  /** PROVISIONAL calendar-day estimate to close; null when NOT_CLOSEABLE. */
+  estimatedDays: { min: number; max: number } | null;
+  windowFit: WindowFit;
+  /** Template text: requirement text, verified years, the estimate, and the window only. */
+  text: string;
+};
+
+/**
+ * What the window does to the decision (only with a window):
+ * NONE                 — no decisive gap is out of reach in time;
+ * CAPPED_AT_CONDITIONS — a decisive gap cannot close in time, but every such
+ *                        gap is ARGUABLE: at most APPLY_WITH_CONDITIONS;
+ * IMPROVE_FIRST        — a decisive gap cannot close in time and nothing in the
+ *                        profile argues for it (NOT_DEFENSIBLE).
+ */
+export const WINDOW_DECISION_EFFECTS = ["NONE", "CAPPED_AT_CONDITIONS", "IMPROVE_FIRST"] as const;
+export type WindowDecisionEffect = (typeof WINDOW_DECISION_EFFECTS)[number];
+
+/** The days left to apply, as the caller supplied them, and the gaps that cannot close in time. */
+export type ApplicationWindowAssessment = {
+  /** Whole days until the posting closes; null when not supplied. */
+  daysRemaining: number | null;
+  /**
+   * Uncompensated, non-barrier MODERATE / CRITICAL gaps whose closure is
+   * EXCEEDS_WINDOW or NOT_CLOSEABLE. Empty when no window was supplied.
+   */
+  notCloseableInWindowIds: string[];
+  /** The MANDATORY ones among notCloseableInWindowIds: they decide the effect. */
+  decisiveGapIds: string[];
+  effect: WindowDecisionEffect;
+};
+
 export type GapAnalysisEntry = {
   requirementId: string;
   priority: RequirementPriority;
@@ -251,6 +342,8 @@ export type GapAnalysisEntry = {
   compensated: boolean;
   /** Present only for a PARTIALLY_MET years requirement whose cause the cited evidence shows. Absent in older results. */
   gapCause?: ExperienceGapCause;
+  /** Defensibility, closure path, and time-to-close vs. the window. Absent in older results. */
+  closure?: GapClosure;
 };
 
 export type LinkedEvidence = {
@@ -284,6 +377,7 @@ export const DECISION_REASON_CODES = [
   "SCREENING_RISK",
   "SCREENING_UNRESOLVED",
   "TARGETED_GAPS",
+  "NOT_CLOSEABLE_IN_WINDOW",
   "CORE_REQUIREMENTS_PROVEN",
 ] as const;
 export type DecisionReasonCode = (typeof DECISION_REASON_CODES)[number];
@@ -321,6 +415,8 @@ export type DecisionActionItem = {
   linkedEvidenceIds: string[];
   /** Same as the gap analysis entry's gapCause. Absent in older results. */
   gapCause?: ExperienceGapCause;
+  /** Same as the gap analysis entry's closure. Absent in older results. */
+  closure?: GapClosure;
   text: string;
 };
 
@@ -347,6 +443,8 @@ export type EvaluationDecisionResult = {
   gapAnalysis: GapAnalysisEntry[];
   decision: ExplainableDecision;
   linkedEvidence: LinkedEvidence[];
+  /** Absent in older results. */
+  applicationWindow?: ApplicationWindowAssessment;
 };
 
 // ---------------------------------------------------------------------------
@@ -360,7 +458,9 @@ export const POLICY_CALIBRATION_STATUSES = ["PROVISIONAL", "CALIBRATED"] as cons
 export type PolicyCalibrationStatus = (typeof POLICY_CALIBRATION_STATUSES)[number];
 
 export const EVALUATION_POLICY = {
-  version: "evaluation-policy.v1-draft",
+  // v2: the fixed 75% compensation share became a context-aware shortfall
+  // tolerance, and gap closure estimates were added.
+  version: "evaluation-policy.v2-draft",
   /** PROVISIONAL until calibrated; surfaced on every result. */
   calibrationStatus: "PROVISIONAL" as PolicyCalibrationStatus,
   /** The experimental values (all of the numeric keys below). */
@@ -368,8 +468,9 @@ export const EVALUATION_POLICY = {
     "statusFulfillment",
     "partialYearsFulfillmentCap",
     "compensationYearsCredit",
-    "compensationMinYearsShare",
+    "compensationShortfallTolerance",
     "compensatingStrengths",
+    "closureDays",
     "fitBandMin",
     "requirementStrengthFactor",
     "tierStrength",
@@ -390,8 +491,29 @@ export const EVALUATION_POLICY = {
    * An alternative the posting states always credits applied years in full.
    */
   compensationYearsCredit: { PROFESSIONAL: 0.5, UNSPECIFIED: 0.75, RELEVANT: 1 } satisfies Record<ExperienceType, number>,
-  /** PROVISIONAL (75%). A years gap is compensated when compensation years reach this share of minYears. */
-  compensationMinYearsShare: 0.75,
+  /**
+   * PROVISIONAL. Replaces v1's single fixed rule ("compensation years >= 75% of
+   * minYears"). A years gap is offset when the shortfall left after
+   * compensation (minYears - compensation years) is within a tolerance set by
+   * what THIS posting says:
+   * - share: the tolerated share of minYears, by priority (a MANDATORY
+   *   requirement tolerates less than a PREFERRED or NICE_TO_HAVE one);
+   * - postingAlternativeShare: added when the posting itself states an
+   *   accepted alternative for the requirement ("or equivalent experience");
+   * - maxYearsShort: an absolute cap, so a large requirement is not offset by
+   *   the share alone (8 of 10 years is still 2 years short);
+   * - minYearsShort: an absolute floor, so a few months short of a small
+   *   requirement are tolerated.
+   * Assumptions NOT made: sector or employer norms, seniority conventions, or
+   * how flexible an employer is in practice beyond the posting text. Those
+   * would need labelled outcomes (calibration) and are out of scope here.
+   */
+  compensationShortfallTolerance: {
+    share: { MANDATORY: 0.2, PREFERRED: 0.35, NICE_TO_HAVE: 0.5 } satisfies Record<Exclude<RequirementPriority, "DISQUALIFIER">, number>,
+    postingAlternativeShare: 0.15,
+    maxYearsShort: { MANDATORY: 1.5, PREFERRED: 2, NICE_TO_HAVE: 3 } satisfies Record<Exclude<RequirementPriority, "DISQUALIFIER">, number>,
+    minYearsShort: 0.25,
+  },
   /** PROVISIONAL. Requirement-specific strengths that can carry a compensation, by Cycle 2 gapResolution. */
   compensatingStrengths: {
     COMPENSABLE: ["STRONG", "MODERATE"],
@@ -436,7 +558,34 @@ export const EVALUATION_POLICY = {
   significantGapLoad: 0.35,
   /** PROVISIONAL. This many uncompensated CRITICAL gaps (or more) make readiness SIGNIFICANT_GAPS. */
   significantCriticalGapCount: 2,
+
+  /**
+   * PROVISIONAL calendar-day ranges [min, max] to close a gap, by closure path.
+   * Engineering defaults pending calibration: they rank gaps against a window,
+   * they are not a promise. EXPERIENCE_TIME is computed from the verified
+   * shortfall instead (365 days per missing year), and NOT_CLOSEABLE has none.
+   */
+  closureDays: {
+    /** Stating something already true (dates, the domain, a condition, a described use). */
+    PROFILE_UPDATE: [0, 2],
+    /** Learning and showing a skill or tool, by Cycle 2 gapSeverity. */
+    SKILL_BUILDING: { MINOR: [7, 21], MODERATE: [21, 60], CRITICAL: [60, 180] } satisfies Record<Exclude<GapSeverity, "NONE">, readonly [number, number]>,
+    /** Reaching a stated language proficiency. */
+    LANGUAGE: [90, 365],
+    CREDENTIAL: {
+      CERTIFICATION: [30, 180],
+      LICENSE: [90, 365],
+      HIGH_SCHOOL: [180, 730],
+      DIPLOMA: [365, 730],
+      BACHELOR: [1095, 1460],
+      MASTER: [365, 730],
+      DOCTORATE: [1095, 1825],
+    } satisfies Record<QualificationLevel, readonly [number, number]>,
+  },
 } as const;
+
+/** Largest application window accepted, in days (an input limit, not a policy number). */
+export const APPLICATION_WINDOW_MAX_DAYS = 365;
 
 export type EvaluationErrorCode =
   | "invalid_language"
@@ -447,6 +596,7 @@ export type EvaluationErrorCode =
   | "invalid_evidence"
   | "invalid_matches"
   | "invalid_application_form"
+  | "invalid_application_window"
   | "no_assessable_requirements"
   | "grounding_violation";
 
