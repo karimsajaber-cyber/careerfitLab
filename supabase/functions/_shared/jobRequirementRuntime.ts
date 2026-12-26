@@ -8,6 +8,8 @@ import { createSupabaseJobParseRepository } from "./jobRequirementSupabase.ts";
 export async function parseJobRequirementsForUser(serviceClient: any, userId: string, body: unknown): Promise<JobParseOutcome> {
   return orchestrateJobRequirementParse(userId, buildJobParseInput(body), {
     repository: createSupabaseJobParseRepository(serviceClient),
-    provider: createOpenAIJobRequirementProvider(Deno.env.get("JOB_REQUIREMENT_PARSER_API_KEY") || ""),
+    get provider() {
+      return createOpenAIJobRequirementProvider(Deno.env.get("JOB_REQUIREMENT_PARSER_API_KEY") || "");
+    },
   });
 }

@@ -19,11 +19,12 @@
 //   language, form, application window, replayed payloads, policy, optional
 //   client idempotencyKey).
 //   A completed run for that key is returned as stored: no quota, no AI. An
-//   interrupted run is resumed from its checkpoints: no new charge, and no
+//   interrupted ON run is resumed from its checkpoints: no new charge, and no
 //   completed AI step runs again. A lease token stops two requests from
 //   working on the same run at once.
 // - Quota: charged once per run, atomically, inside PostgreSQL
-//   (begin_job_evaluation). The limits live only in job_evaluation_configuration.
+//   (begin_job_evaluation for ON, begin_test_job_evaluation for TEST).
+//   TEST uses a separate lifetime cap and never resumes paid work.
 //   AI attempts inside a run are registered under the run (capped per run) and
 //   do not draw on the standalone Cycle 1 / 2 quotas.
 // - Persistence is strict: a checkpoint or completion the database does not
@@ -106,7 +107,7 @@ export type JobEvaluationFailureReason =
 
 /** Runtime settings only. Daily limits are NOT here: PostgreSQL owns and enforces them. */
 export type JobEvaluationConfiguration = {
-  mode: "off" | "on";
+  mode: "off" | "on" | "test";
   supportOperationTimeoutMs: number;
 };
 
@@ -168,24 +169,27 @@ export type JobEvaluationRunRecord = {
 export type JobEvaluationRepository = {
   readConfiguration(): Promise<JobEvaluationConfiguration>;
   /** Atomic: finds / resumes / creates the run for (user, requestKey) and charges quota at most once. */
-  beginEvaluation(userId: string, requestKey: string): Promise<BeginEvaluationResult>;
+  beginEvaluation(userId: string, requestKey: string, test: boolean): Promise<BeginEvaluationResult>;
   /** Registers one AI attempt (a Cycle 1 / 2 attempt row) under the run, within the per-run cap. */
-  reserveCycleAttempt(evaluationId: string, leaseToken: string, step: CycleStep): Promise<CycleAttemptReservation>;
+  reserveCycleAttempt(evaluationId: string, leaseToken: string, step: CycleStep, test: boolean): Promise<CycleAttemptReservation>;
+  authorizeTestMatching(evaluationId: string, leaseToken: string): Promise<boolean>;
   /** True only when the database confirmed the write. */
   saveCheckpoint(evaluationId: string, leaseToken: string, checkpoint: JobEvaluationCheckpoint): Promise<boolean>;
   /** True only when the database confirmed the write. */
   completeEvaluation(evaluationId: string, leaseToken: string, record: JobEvaluationRunRecord): Promise<boolean>;
 };
 
+type EvaluationCycles = {
+  jobParsing: { repository: JobParseRepository; provider: JobParseProvider };
+  evidenceMatching: { repository: EvidenceMatchingRepository; provider: EvidenceMatchingProvider };
+};
+
 export type JobEvaluationDependencies = {
   repository: JobEvaluationRepository;
   /** Null when JOB_EVALUATION_SIGNING_KEY is missing: the pipeline then fails closed. */
   signer: ReplaySigner | null;
-  jobParsing: { repository: JobParseRepository; provider: JobParseProvider };
-  /** Its repository also loads the stored career profile (by verified user id). */
-  evidenceMatching: { repository: EvidenceMatchingRepository; provider: EvidenceMatchingProvider };
   now?: () => number;
-};
+} & (EvaluationCycles | { cyclesForMode(mode: "on" | "test"): EvaluationCycles | null });
 
 export type CandidateEvidencePayload = { evidence: CandidateEvidenceSet; matches: RequirementMatchSet };
 
@@ -387,11 +391,11 @@ export async function jobEvaluationRequestKey(parts: {
 // Cycle repositories as seen from inside a run: AI attempts are registered
 // under the run (one quota), telemetry still goes to the cycle's attempt row.
 // ---------------------------------------------------------------------------
-type RunContext = { repository: JobEvaluationRepository; evaluationId: string; leaseToken: string; timeoutMs: number };
+type RunContext = { repository: JobEvaluationRepository; evaluationId: string; leaseToken: string; timeoutMs: number; test: boolean };
 type ReservationSeen = { attemptId: string | null; refusal: "exhausted" | "lease_lost" | null };
 
 async function reserveUnderRun(run: RunContext, step: CycleStep, seen: ReservationSeen): Promise<string | null> {
-  const reservation = await bounded(run.repository.reserveCycleAttempt(run.evaluationId, run.leaseToken, step), run.timeoutMs);
+  const reservation = await bounded(run.repository.reserveCycleAttempt(run.evaluationId, run.leaseToken, step, run.test), run.timeoutMs);
   if (reservation.state === "reserved") {
     seen.attemptId = reservation.attemptId;
     return reservation.attemptId;
@@ -453,15 +457,20 @@ export async function runJobEvaluationForUser(
   } catch {
     return fail("pipeline", "configuration_unavailable");
   }
-  if (configuration.mode !== "on") return fail("pipeline", "disabled");
+  if (configuration.mode !== "on" && configuration.mode !== "test") return fail("pipeline", "disabled");
   // Without the signing key nothing returned could be replayed safely: fail closed.
   if (!signer) return fail("pipeline", "signing_unconfigured");
+  const test = configuration.mode === "test";
+  const cycles = "cyclesForMode" in dependencies
+    ? dependencies.cyclesForMode(configuration.mode)
+    : test ? null : dependencies;
+  if (!cycles) return fail("pipeline", "provider_unconfigured");
   const supportTimeout = configuration.supportOperationTimeoutMs;
 
   // Profile: loaded by the verified user id only.
   let storedProfile: unknown;
   try {
-    storedProfile = await bounded(dependencies.evidenceMatching.repository.loadProfile(userId), supportTimeout);
+    storedProfile = await bounded(cycles.evidenceMatching.repository.loadProfile(userId), supportTimeout);
   } catch {
     return fail("pipeline", "profile_unavailable");
   }
@@ -540,7 +549,7 @@ export async function runJobEvaluationForUser(
 
   let begin: BeginEvaluationResult;
   try {
-    begin = await bounded(repository.beginEvaluation(userId, requestKey), supportTimeout);
+    begin = await bounded(repository.beginEvaluation(userId, requestKey, test), supportTimeout);
   } catch {
     return fail("pipeline", "quota_unavailable");
   }
@@ -568,7 +577,9 @@ export async function runJobEvaluationForUser(
     };
   }
 
-  const run: RunContext = { repository, evaluationId: begin.evaluationId, leaseToken: begin.leaseToken, timeoutMs: supportTimeout };
+  // TEST has no paid resume path, even if a write or provider response was lost.
+  if (test && begin.state !== "started") return fail("pipeline", "quota_exceeded");
+  const run: RunContext = { repository, evaluationId: begin.evaluationId, leaseToken: begin.leaseToken, timeoutMs: supportTimeout, test };
   const sources: { requirements: RequirementsSource | null; evidence: EvidenceSource | null } = { requirements: null, evidence: null };
   let requirementCount: number | null = null;
   let evidenceCount: number | null = null;
@@ -592,12 +603,12 @@ export async function runJobEvaluationForUser(
       return false;
     }
   };
-  // Retryable failures keep the charge and the checkpoints (a retry resumes);
-  // terminal ones release the charge. A lost lease belongs to another request.
+  // Only ON resumes interrupted runs. SQL never refunds TEST or paid attempts.
+  // A lost lease belongs to another request.
   const stop = async (failure: JobEvaluationFailure): Promise<JobEvaluationFailure> => {
     if (failure.reason !== "lease_lost") {
       await complete({
-        status: jobEvaluationFailureResponse(failure).retryable ? "interrupted" : "failed",
+        status: !test && jobEvaluationFailureResponse(failure).retryable ? "interrupted" : "failed",
         outcome: failure.reason,
         failedStage: failure.stage,
         validationErrorCodes: (failure.validationErrorCodes ?? []).slice(0, 20),
@@ -626,10 +637,10 @@ export async function runJobEvaluationForUser(
   }
   const requirementsFromCheckpoint = !replayedRequirements && requirementParseResult !== null;
   if (!requirementParseResult) {
-    const cycle = jobParsingUnderRun(dependencies.jobParsing.repository, run);
+    const cycle = jobParsingUnderRun(cycles.jobParsing.repository, run);
     const parsed = await orchestrateJobRequirementParse(userId, buildJobParseInput({ jobDescription, language }), {
       repository: cycle.repository,
-      provider: dependencies.jobParsing.provider,
+      provider: cycles.jobParsing.provider,
       now,
     });
     if (!parsed.ok) {
@@ -665,11 +676,22 @@ export async function runJobEvaluationForUser(
   }
   const evidenceFromCheckpoint = !replayedEvidence && candidateEvidence !== null;
   if (!candidateEvidence) {
-    const cycle = evidenceMatchingUnderRun(dependencies.evidenceMatching.repository, run, storedProfile);
+    const cycle = evidenceMatchingUnderRun(cycles.evidenceMatching.repository, run, storedProfile);
+    const inner = cycles.evidenceMatching.provider;
+    // One telemetry row covers two paid calls. Recheck expiry, grant, mode and
+    // lease after extraction, inside the existing matching timeout.
+    const provider: EvidenceMatchingProvider = !test ? inner : {
+      ...inner,
+      async matchRequirements(request, signal) {
+        const allowed = await bounded(repository.authorizeTestMatching(run.evaluationId, run.leaseToken), supportTimeout);
+        if (allowed !== true || signal.aborted) throw new Error("Test matching unavailable");
+        return inner.matchRequirements(request, signal);
+      },
+    };
     const matched = await runEvidenceMatchingForUser(
       userId,
       { jobDescription, requirementParseResult, language },
-      { repository: cycle.repository, provider: dependencies.evidenceMatching.provider, now },
+      { repository: cycle.repository, provider, now },
     );
     if (!matched.ok) {
       const refusal = matched.reason === "quota_exceeded" ? cycleRefusal("evidence", cycle.seen.refusal) : null;

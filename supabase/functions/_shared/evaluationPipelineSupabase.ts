@@ -27,7 +27,7 @@ export function readJobEvaluationConfigurationRow(value: unknown): JobEvaluation
   const row = isObject(value) ? value : {};
   const timeout = row.support_operation_timeout_ms;
   return {
-    mode: row.mode === "on" ? "on" : "off",
+    mode: row.mode === "on" || row.mode === "test" ? row.mode : "off",
     supportOperationTimeoutMs: typeof timeout === "number" && timeout >= 100 && timeout <= 5_000
       ? timeout
       : DEFAULT_JOB_EVALUATION_CONFIGURATION.supportOperationTimeoutMs,
@@ -77,20 +77,31 @@ export function createSupabaseJobEvaluationRepository(client: ServerSupabaseClie
       return readJobEvaluationConfigurationRow(data);
     },
 
-    async beginEvaluation(userId, requestKey) {
-      const { data, error } = await client.rpc("begin_job_evaluation", { p_user_id: userId, p_request_key: requestKey });
+    async beginEvaluation(userId, requestKey, test) {
+      const name = test ? "begin_test_job_evaluation" : "begin_job_evaluation";
+      const { data, error } = await client.rpc(name, { p_user_id: userId, p_request_key: requestKey });
       if (error) throw new Error("job evaluation begin unavailable");
       return readBeginEvaluationResult(data);
     },
 
-    async reserveCycleAttempt(evaluationId, leaseToken, step) {
-      const { data, error } = await client.rpc("reserve_job_evaluation_cycle_attempt", {
+    async reserveCycleAttempt(evaluationId, leaseToken, step, test) {
+      const name = test ? "reserve_test_job_evaluation_step" : "reserve_job_evaluation_cycle_attempt";
+      const { data, error } = await client.rpc(name, {
         p_evaluation_id: evaluationId,
         p_lease_token: leaseToken,
         p_step: step,
       });
       if (error) throw new Error("job evaluation cycle attempt unavailable");
       return readCycleAttemptReservation(data);
+    },
+
+    async authorizeTestMatching(evaluationId, leaseToken) {
+      const { data, error } = await client.rpc("reserve_test_job_evaluation_step", {
+        p_evaluation_id: evaluationId,
+        p_lease_token: leaseToken,
+        p_step: "matching",
+      });
+      return !error && isObject(data) && data.state === "authorized";
     },
 
     async saveCheckpoint(evaluationId, leaseToken, checkpoint) {
