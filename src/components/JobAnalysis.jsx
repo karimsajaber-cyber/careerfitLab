@@ -2,17 +2,21 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   ArrowUpRight,
+  Building2,
   CalendarClock,
+  ChevronDown,
   CircleAlert,
   CircleCheck,
   CircleHelp,
   CircleMinus,
   CircleX,
+  ClipboardList,
   Eraser,
   Eye,
   FileText,
   Gauge,
   Hourglass,
+  Info,
   Layers,
   Lightbulb,
   ListChecks,
@@ -76,10 +80,26 @@ const COPY = {
     languageNote: "This report's written explanations are in Arabic. Run the analysis again to get them in English.",
     provisional: "Scores use a provisional policy that has not yet been calibrated on real outcomes. Treat them as guidance.",
     verdictLabel: "Executive verdict",
-    summaryStats: (total, met, gaps) => `${total} requirements · ${met} met · ${gaps} gaps`,
+    summaryStats: (total, met, gaps, toConfirm) => `${total} ${total === 1 ? "requirement" : "requirements"} · ${met} met · ${gaps} ${gaps === 1 ? "gap" : "gaps"} · ${toConfirm} to confirm`,
     whyTitle: "Decision reasons",
     strengthsTitle: "Strongest evidence",
     noStrengths: "No requirement is backed by substantiated evidence yet.",
+    moreStrengths: (count) => `+${count} more in the evidence matrix`,
+    topStepsTitle: "Top next steps",
+    moreSteps: (count) => `${count} more in the full action plan`,
+    openStep: "Details",
+    factsNote: "Quoted text is taken word for word from your profile or the posting. Scores, time estimates, and assessments are our inference from that evidence, not verified facts.",
+    researchTitle: "Company reputation & research",
+    researchStatus: "Not available yet",
+    researchText: "We only show company information that comes from a verified source. None is connected yet, so nothing here is estimated or guessed.",
+    postingDetailsTitle: "Posting details",
+    postingDetailsHint: "What the posting says about pay, openings, the deadline, or how to apply. These describe the job, not you, so they are not counted as requirements or gaps.",
+    postingDetailKinds: { PAY_OFFERED: "Pay offered", OPENINGS: "Openings", DEADLINE: "Deadline", APPLICATION_METHOD: "How to apply" },
+    seeStep: (number) => `See step ${number} in the action plan`,
+    estimate: "Estimate",
+    assessment: "Assessment",
+    closurePaths: { PROFILE_UPDATE: "Profile update", SKILL_BUILDING: "Learnable", CREDENTIAL: "Credential", EXPERIENCE_TIME: "Needs work time", NOT_CLOSEABLE: "Not closed by learning" },
+    days: (min, max) => (min === max ? `~${max} ${max === 1 ? "day" : "days"}` : `~${min}–${max} days`),
     dimensionsTitle: "Four-dimension scorecard",
     dimensionsHint: "Each dimension answers a different question. They are never combined into one score.",
     screeningTitle: "Application screening",
@@ -92,6 +112,7 @@ const COPY = {
     filterAll: "All",
     filterGaps: "Gaps",
     filterMet: "Met",
+    filterConfirm: "To confirm",
     colRequirement: "Requirement",
     colStatus: "Status",
     colEvidence: "Your evidence",
@@ -150,10 +171,26 @@ const COPY = {
     languageNote: "الشروحات في هذا التقرير باللغة الإنجليزية. أعد التحليل للحصول عليها بالعربية.",
     provisional: "تعتمد الدرجات على سياسة أولية لم تُعايَر بعد على نتائج فعلية، فاستخدمها كإرشاد.",
     verdictLabel: "الحكم التنفيذي",
-    summaryStats: (total, met, gaps) => `${total.toLocaleString("ar")} متطلبات · ${met.toLocaleString("ar")} مستوفاة · ${gaps.toLocaleString("ar")} فجوات`,
+    summaryStats: (total, met, gaps, toConfirm) => `${total.toLocaleString("ar")} متطلبات · ${met.toLocaleString("ar")} مستوفاة · ${gaps.toLocaleString("ar")} فجوات · ${toConfirm.toLocaleString("ar")} للتأكيد`,
     whyTitle: "أسباب القرار",
     strengthsTitle: "أقوى أدلتك",
     noStrengths: "لا يوجد متطلب مدعوم بدليل موثّق بعد.",
+    moreStrengths: (count) => `+${count.toLocaleString("ar")} في مصفوفة الأدلة`,
+    topStepsTitle: "أهم الخطوات التالية",
+    moreSteps: (count) => `${count.toLocaleString("ar")} خطوات أخرى في خطة العمل الكاملة`,
+    openStep: "التفاصيل",
+    factsNote: "النصوص المقتبسة مأخوذة حرفياً من ملفك أو من الإعلان. أما الدرجات وتقديرات الوقت والتقييمات فهي استنتاجنا من تلك الأدلة، وليست حقائق موثّقة.",
+    researchTitle: "سمعة الشركة ومعلومات عنها",
+    researchStatus: "غير متاح بعد",
+    researchText: "لا نعرض معلومات عن الشركة إلا من مصدر موثّق. لا يوجد مصدر موثّق متصل بعد، لذلك لا نقدّر ولا نخمّن شيئاً هنا.",
+    postingDetailsTitle: "تفاصيل الإعلان",
+    postingDetailsHint: "ما يذكره الإعلان عن الراتب أو عدد الشواغر أو آخر موعد أو طريقة التقديم. هذه تصف الوظيفة لا تصفك، لذلك لا تُحتسب متطلبات ولا فجوات.",
+    postingDetailKinds: { PAY_OFFERED: "الراتب المعروض", OPENINGS: "عدد الشواغر", DEADLINE: "آخر موعد", APPLICATION_METHOD: "طريقة التقديم" },
+    seeStep: (number) => `راجع الخطوة ${number.toLocaleString("ar")} في خطة العمل`,
+    estimate: "تقدير",
+    assessment: "تقييم",
+    closurePaths: { PROFILE_UPDATE: "تحديث الملف", SKILL_BUILDING: "يمكن تعلّمها", CREDENTIAL: "مؤهل", EXPERIENCE_TIME: "تحتاج وقت عمل", NOT_CLOSEABLE: "لا يسدّها التعلّم" },
+    days: (min, max) => (min === max ? `~${max.toLocaleString("ar")} يوم` : `~${min.toLocaleString("ar")}–${max.toLocaleString("ar")} يوماً`),
     dimensionsTitle: "بطاقة الأبعاد الأربعة",
     dimensionsHint: "كل بُعد يجيب عن سؤال مختلف، ولا تُدمج في درجة واحدة.",
     screeningTitle: "فرز الطلبات",
@@ -166,6 +203,7 @@ const COPY = {
     filterAll: "الكل",
     filterGaps: "الفجوات",
     filterMet: "المستوفاة",
+    filterConfirm: "للتأكيد",
     colRequirement: "المتطلب",
     colStatus: "الحالة",
     colEvidence: "أدلتك",
@@ -239,7 +277,7 @@ const MATCH_STATUSES = {
   MET: { key: "met", icon: CircleCheck, en: "Met", ar: "مستوفى" },
   PARTIALLY_MET: { key: "partial", icon: CircleAlert, en: "Partial", ar: "جزئي" },
   MISSING: { key: "missing", icon: CircleX, en: "Missing", ar: "مفقود" },
-  UNKNOWN: { key: "unknown", icon: CircleHelp, en: "Unknown", ar: "غير معروف" },
+  UNKNOWN: { key: "unknown", icon: CircleHelp, en: "Not stated", ar: "غير مذكور" },
   NOT_APPLICABLE: { key: "na", icon: CircleMinus, en: "Not applicable", ar: "لا ينطبق" },
 };
 
@@ -274,8 +312,12 @@ const asArray = (value) => (Array.isArray(value) ? value : []);
 const percent = (ratio) => (typeof ratio === "number" && Number.isFinite(ratio) ? Math.round(Math.max(0, Math.min(1, ratio)) * 100) : null);
 const score = (value) => (typeof value === "number" && Number.isFinite(value) ? Math.round(Math.max(0, Math.min(100, value))) : null);
 const roundYears = (value) => (typeof value === "number" && Number.isFinite(value) ? Math.round(value * 10) / 10 : null);
-const isGapStatus = (status) => status === "PARTIALLY_MET" || status === "MISSING" || status === "UNKNOWN";
-const rowAnchor = (requirementId) => `job-req-${String(requirementId).replace(/[^A-Za-z0-9_-]/g, "")}`;
+// Not stated is not missing: UNKNOWN rows are "to confirm", counted apart from gaps.
+const isGapStatus = (status) => status === "PARTIALLY_MET" || status === "MISSING";
+const isToConfirm = (status) => status === "UNKNOWN";
+const safeId = (requirementId) => String(requirementId).replace(/[^A-Za-z0-9_-]/g, "");
+const rowAnchor = (requirementId) => `job-req-${safeId(requirementId)}`;
+const stepAnchor = (requirementId) => `job-step-${safeId(requirementId)}`;
 
 function createIdempotencyKey() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -407,8 +449,12 @@ export function buildReport(response) {
     actionsByRequirement.set(item.requirementId, [...(actionsByRequirement.get(item.requirementId) ?? []), item]);
   }
   const requirementsById = new Map(requirements.map((requirement) => [requirement.id, requirement]));
+  // Posting details (pay, openings, deadline, how to apply) describe the job, not the
+  // candidate: listed on their own, never as requirement rows. Absent in older results.
+  const postingDetails = asArray(evaluation.postingDetails).filter((detail) => detail && typeof detail.requirementId === "string");
+  const detailIds = new Set(postingDetails.map((detail) => detail.requirementId));
 
-  const rows = requirements.map((requirement) => {
+  const rows = requirements.filter((requirement) => !detailIds.has(requirement.id)).map((requirement) => {
     const match = matches.get(requirement.id) ?? null;
     const gap = gaps.get(requirement.id) ?? null;
     const evidenceIds = asArray(match?.matchedEvidenceIds ?? gap?.linkedEvidenceIds);
@@ -426,7 +472,13 @@ export function buildReport(response) {
     (a, b) => (PRIORITY_ORDER[a.priority] ?? 9) - (PRIORITY_ORDER[b.priority] ?? 9) || (b.weight ?? 0) - (a.weight ?? 0),
   );
 
-  return { evaluation, rows, requirementsById, actionItems };
+  // One number per requirement: the matrix and the summary point to the step instead of repeating it.
+  const stepByRequirement = new Map();
+  actionItems.forEach((item, index) => {
+    if (!stepByRequirement.has(item.requirementId)) stepByRequirement.set(item.requirementId, index + 1);
+  });
+
+  return { evaluation, rows, requirementsById, actionItems, postingDetails, stepByRequirement };
 }
 
 // ---------------------------------------------------------------------------
@@ -596,14 +648,40 @@ function DimensionsGrid({ evaluation, rows, language }) {
         )}
         <div className="stat-tiles stat-tiles--two">
           <StatTile value={count(readiness.criticalGapIds)} name={ar ? "فجوات حرجة" : "Critical gaps"} tone={count(readiness.criticalGapIds) ? "negative" : "neutral"} />
-          <StatTile value={count(readiness.nonBridgeableGapIds)} name={ar ? "يصعب سدّها" : "Hard to close"} tone={count(readiness.nonBridgeableGapIds) ? "negative" : "neutral"} />
+          <StatTile value={count(readiness.nonBridgeableGapIds)} name={ar ? "تحتاج جهداً أطول" : "Need longer effort"} tone={count(readiness.nonBridgeableGapIds) ? "negative" : "neutral"} />
         </div>
       </DimensionCard>
     </div>
   );
 }
 
-function VerdictHero({ evaluation, rows, requirementText, language, copy }) {
+/** Reasons with the same code read as one item: one line, or one heading over its items. */
+function groupReasons(reasons) {
+  const groups = [];
+  const byCode = new Map();
+  for (const reason of reasons) {
+    const group = byCode.get(reason.code);
+    if (group) group.texts.push(reason.text);
+    else {
+      const created = { code: reason.code, texts: [reason.text] };
+      byCode.set(reason.code, created);
+      groups.push(created);
+    }
+  }
+  return groups;
+}
+
+/** "Learnable · ~21–60 days": the server's closure fields, without restating its text. */
+function closureSummary(closure, copy) {
+  if (!closure?.path) return null;
+  const path = copy.closurePaths[closure.path] ?? closure.path;
+  const days = closure.estimatedDays;
+  return days && Number.isFinite(days.min) && Number.isFinite(days.max) ? `${path} · ${copy.days(days.min, days.max)}` : path;
+}
+
+const TOP_COUNT = 3;
+
+function VerdictHero({ evaluation, rows, actionItems, stepByRequirement, requirementText, language, copy, onViewStep }) {
   const decision = evaluation.decision;
   const meta = DECISIONS[decision.decision];
   const tone = meta?.tone ?? "neutral";
@@ -611,7 +689,10 @@ function VerdictHero({ evaluation, rows, requirementText, language, copy }) {
   const [decisionLabel, decisionSummary] = meta?.[language] ?? [decision.decision, ""];
   const met = rows.filter((row) => row.status === "MET").length;
   const gaps = rows.filter((row) => isGapStatus(row.status)).length;
+  const toConfirm = rows.filter((row) => isToConfirm(row.status)).length;
   const strengths = asArray(decision.strengths);
+  const topStrengths = strengths.slice(0, TOP_COUNT);
+  const topSteps = actionItems.slice(0, TOP_COUNT);
 
   return (
     <section className={`verdict-card verdict-card--${tone}`} aria-labelledby="verdict-title">
@@ -626,24 +707,29 @@ function VerdictHero({ evaluation, rows, requirementText, language, copy }) {
           {decisionSummary && <p className="verdict-card__summary">{decisionSummary}</p>}
         </div>
         {rows.length > 0 && (
-          <div className="verdict-card__stats" aria-label={copy.summaryStats(rows.length, met, gaps)}>
+          <div className="verdict-card__stats" aria-label={copy.summaryStats(rows.length, met, gaps, toConfirm)}>
             <div><strong>{rows.length}</strong><span>{language === "ar" ? "متطلبات" : "Requirements"}</span></div>
             <div className="is-positive"><strong>{met}</strong><span>{copy.filterMet}</span></div>
             <div className="is-caution"><strong>{gaps}</strong><span>{copy.filterGaps}</span></div>
+            <div className="is-neutral"><strong>{toConfirm}</strong><span>{copy.filterConfirm}</span></div>
           </div>
         )}
       </div>
 
-      <div className="verdict-card__columns">
+      <div className="verdict-card__columns verdict-card__columns--three">
         <div className="verdict-card__column">
           <h3><ListChecks {...ICON} /> {copy.whyTitle}</h3>
           <ul className="icon-list">
-            {asArray(decision.reasons).map((reason, index) => {
-              const [Icon, reasonTone] = REASON_ICONS[reason.code] ?? [CircleHelp, "neutral"];
+            {groupReasons(asArray(decision.reasons)).map((group) => {
+              const [Icon, reasonTone] = REASON_ICONS[group.code] ?? [CircleHelp, "neutral"];
               return (
-                <li key={`${reason.code}-${index}`}>
+                <li key={group.code}>
                   <span className={`icon-list__icon icon-list__icon--${reasonTone}`}><Icon size={15} strokeWidth={2.25} aria-hidden="true" /></span>
-                  <span>{reason.text}</span>
+                  {group.texts.length === 1 ? (
+                    <span>{group.texts[0]}</span>
+                  ) : (
+                    <ul className="reason-group">{group.texts.map((text) => <li key={text}>{text}</li>)}</ul>
+                  )}
                 </li>
               );
             })}
@@ -651,21 +737,85 @@ function VerdictHero({ evaluation, rows, requirementText, language, copy }) {
         </div>
         <div className="verdict-card__column">
           <h3><Sparkles {...ICON} /> {copy.strengthsTitle}</h3>
-          {strengths.length > 0 ? (
-            <ul className="icon-list">
-              {strengths.map((strength) => (
-                <li key={strength.requirementId}>
-                  <span className="icon-list__icon icon-list__icon--positive"><ShieldCheck size={15} strokeWidth={2.25} aria-hidden="true" /></span>
-                  <span><b>{requirementText(strength.requirementId)}</b>{strength.text}</span>
-                </li>
-              ))}
-            </ul>
+          {topStrengths.length > 0 ? (
+            <>
+              <ul className="icon-list">
+                {topStrengths.map((strength) => (
+                  <li key={strength.requirementId}>
+                    <span className="icon-list__icon icon-list__icon--positive"><ShieldCheck size={15} strokeWidth={2.25} aria-hidden="true" /></span>
+                    {/* The server text already names the requirement and quotes the evidence. */}
+                    <span>{strength.text}</span>
+                  </li>
+                ))}
+              </ul>
+              {strengths.length > TOP_COUNT && <p className="fine-print">{copy.moreStrengths(strengths.length - TOP_COUNT)}</p>}
+            </>
           ) : (
             <p className="empty-note">{copy.noStrengths}</p>
           )}
         </div>
+        <div className="verdict-card__column">
+          <h3><Lightbulb {...ICON} /> {copy.topStepsTitle}</h3>
+          {topSteps.length > 0 ? (
+            <>
+              <ol className="top-steps">
+                {topSteps.map((item) => {
+                  const kind = ACTION_KINDS[item.kind];
+                  const summary = closureSummary(item.closure, copy);
+                  const number = stepByRequirement.get(item.requirementId);
+                  return (
+                    <li key={item.requirementId}>
+                      <span className="top-steps__number" aria-hidden="true">{number}</span>
+                      <div>
+                        <b dir="auto">{requirementText(item.requirementId)}</b>
+                        <span className="top-steps__meta">{kind?.[language] ?? item.kind}{summary ? ` · ${summary}` : ""}</span>
+                        <a className="step-ref" href={`#${stepAnchor(item.requirementId)}`} onClick={(event) => onViewStep(event, item.requirementId)}>
+                          {copy.openStep}<ArrowUpRight size={13} aria-hidden="true" />
+                        </a>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ol>
+              {actionItems.length > TOP_COUNT && <p className="fine-print">{copy.moreSteps(actionItems.length - TOP_COUNT)}</p>}
+            </>
+          ) : (
+            <p className="empty-note">{copy.noActions}</p>
+          )}
+        </div>
+      </div>
+      <p className="fine-print verdict-card__facts"><Info size={13} aria-hidden="true" />{copy.factsNote}</p>
+    </section>
+  );
+}
+
+/** Company reputation: shown only from a verified source. None is connected, so this never guesses. */
+function CompanyResearch({ copy }) {
+  return (
+    <section className="research-card" aria-labelledby="research-title">
+      <span className="panel__icon" aria-hidden="true"><Building2 size={18} /></span>
+      <div>
+        <h2 id="research-title">{copy.researchTitle}<Pill tone="neutral">{copy.researchStatus}</Pill></h2>
+        <p>{copy.researchText}</p>
       </div>
     </section>
+  );
+}
+
+/** Collapsible report section; the summary row keeps the panel heading. */
+function ReportSection({ id, icon: Icon, title, hint, open, onToggle, children }) {
+  return (
+    <details className="report-section" id={`report-${id}`} open={open} onToggle={(event) => onToggle(id, event.currentTarget.open)}>
+      <summary className="report-section__summary">
+        <span className="panel__icon" aria-hidden="true"><Icon size={18} /></span>
+        <span className="report-section__title">
+          <span className="report-section__name" role="heading" aria-level={2}>{title}</span>
+          {hint && <span className="report-section__hint">{hint}</span>}
+        </span>
+        <ChevronDown className="report-section__chevron" size={18} aria-hidden="true" />
+      </summary>
+      <div className="report-section__body">{children}</div>
+    </details>
   );
 }
 
@@ -680,7 +830,7 @@ function GapCause({ cause, copy }) {
   );
 }
 
-/** Server-derived closure: defensibility, what closes the gap, and time-to-close vs. the deadline. */
+/** Server-derived closure: defensibility, what closes the gap, and time-to-close vs. the deadline. An estimate, labelled as one. */
 function GapClosure({ closure, copy }) {
   if (!closure?.text) return null;
   const fit = closure.windowFit && closure.windowFit !== "NO_WINDOW" ? closure.windowFit : null;
@@ -688,52 +838,49 @@ function GapClosure({ closure, copy }) {
     <p className={`gap-closure${fit ? ` gap-closure--${fit.toLowerCase().replace(/_/g, "-")}` : ""}`} dir="auto">
       <Hourglass className="gap-closure__icon" size={14} strokeWidth={2.25} aria-hidden="true" />
       <span>
-        <b>{copy.closureLabel}{fit && <span className="gap-closure__fit">{copy.windowFit[fit]}</span>}</b>
+        <b>
+          {copy.closureLabel}
+          <span className="gap-closure__estimate">{copy.estimate}</span>
+          {fit && <span className="gap-closure__fit">{copy.windowFit[fit]}</span>}
+        </b>
         {closure.text}
       </span>
     </p>
   );
 }
 
-function ActionPlan({ actionItems, requirementText, language, copy, onViewRequirement }) {
+function ActionPlan({ actionItems, requirementText, language, copy, onViewRequirement, highlightedStep }) {
+  if (!actionItems.length) return <p className="empty-note">{copy.noActions}</p>;
   return (
-    <section className="panel" aria-labelledby="actions-title">
-      <div className="panel__heading">
-        <span className="panel__icon" aria-hidden="true"><Lightbulb size={18} /></span>
-        <div>
-          <h2 id="actions-title">{copy.actionsTitle}</h2>
-          <p>{copy.actionsHint}</p>
-        </div>
-      </div>
-      {actionItems.length > 0 ? (
-        <ol className="action-list">
-          {actionItems.map((item, index) => {
-            const kind = ACTION_KINDS[item.kind];
-            const KindIcon = kind?.icon ?? Target;
-            return (
-              <li key={`${item.requirementId}-${item.kind}-${index}`} className="action-card">
-                <span className="action-card__number" aria-hidden="true">{index + 1}</span>
-                <div className="action-card__body">
-                  <div className="action-card__meta">
-                    <span className="action-card__kind"><KindIcon size={14} strokeWidth={2.25} aria-hidden="true" />{kind?.[language] ?? item.kind}</span>
-                    <TierBadge priority={item.priority} language={language} />
-                  </div>
-                  <GapCause cause={item.gapCause} copy={copy} />
-                  <GapClosure closure={item.closure} copy={copy} />
-                  <p className="action-card__text">{item.text}</p>
-                  <a className="action-card__link" href={`#${rowAnchor(item.requirementId)}`} onClick={(event) => onViewRequirement(event, item.requirementId)}>
-                    <span>{requirementText(item.requirementId)}</span>
-                    <ArrowUpRight size={14} aria-hidden="true" />
-                  </a>
-                </div>
-              </li>
-            );
-          })}
-        </ol>
-      ) : (
-        <p className="empty-note">{copy.noActions}</p>
-      )}
-    </section>
+    <ol className="action-list">
+      {actionItems.map((item, index) => {
+        const kind = ACTION_KINDS[item.kind];
+        const KindIcon = kind?.icon ?? Target;
+        return (
+          <li
+            key={`${item.requirementId}-${item.kind}-${index}`}
+            id={stepAnchor(item.requirementId)}
+            className={`action-card${highlightedStep === item.requirementId ? " is-highlighted" : ""}`}
+          >
+            <span className="action-card__number" aria-hidden="true">{index + 1}</span>
+            <div className="action-card__body">
+              <div className="action-card__meta">
+                <span className="action-card__kind"><KindIcon size={14} strokeWidth={2.25} aria-hidden="true" />{kind?.[language] ?? item.kind}</span>
+                <TierBadge priority={item.priority} language={language} />
+              </div>
+              <a className="action-card__link" href={`#${rowAnchor(item.requirementId)}`} onClick={(event) => onViewRequirement(event, item.requirementId)}>
+                <span>{requirementText(item.requirementId)}</span>
+                <ArrowUpRight size={14} aria-hidden="true" />
+              </a>
+              <GapCause cause={item.gapCause} copy={copy} />
+              <GapClosure closure={item.closure} copy={copy} />
+              {/* The gap note alone: the requirement is already named in the link above. */}
+              <p className="action-card__text" dir="auto">{item.gapNote ?? item.text}</p>
+            </div>
+          </li>
+        );
+      })}
+    </ol>
   );
 }
 
@@ -753,27 +900,25 @@ function EvidenceQuote({ item, language, copy }) {
   );
 }
 
-function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId }) {
-  const counts = { all: rows.length, gaps: rows.filter((row) => isGapStatus(row.status)).length, met: rows.filter((row) => row.status === "MET").length };
-  const visible = rows.filter((row) => (filter === "gaps" ? isGapStatus(row.status) : filter === "met" ? row.status === "MET" : true));
+const MATRIX_FILTERS = {
+  all: () => true,
+  gaps: (row) => isGapStatus(row.status),
+  confirm: (row) => isToConfirm(row.status),
+  met: (row) => row.status === "MET",
+};
+
+function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId, stepByRequirement, onViewStep }) {
+  const counts = Object.fromEntries(Object.entries(MATRIX_FILTERS).map(([key, test]) => [key, rows.filter(test).length]));
+  const visible = rows.filter(MATRIX_FILTERS[filter] ?? MATRIX_FILTERS.all);
 
   return (
-    <section className="panel matrix" aria-labelledby="matrix-title">
-      <div className="matrix__heading">
-        <div className="panel__heading">
-          <span className="panel__icon" aria-hidden="true"><Layers size={18} /></span>
-          <div>
-            <h2 id="matrix-title">{copy.matrixTitle}</h2>
-            <p>{copy.matrixHint}</p>
-          </div>
-        </div>
-        <div className="segmented" role="group" aria-label={copy.matrixTitle}>
-          {[["all", copy.filterAll], ["gaps", copy.filterGaps], ["met", copy.filterMet]].map(([key, name]) => (
-            <button key={key} type="button" aria-pressed={filter === key} onClick={() => onFilterChange(key)}>
-              {name}<span>{counts[key]}</span>
-            </button>
-          ))}
-        </div>
+    <div className="matrix">
+      <div className="segmented" role="group" aria-label={copy.matrixTitle}>
+        {[["all", copy.filterAll], ["gaps", copy.filterGaps], ["confirm", copy.filterConfirm], ["met", copy.filterMet]].map(([key, name]) => (
+          <button key={key} type="button" aria-pressed={filter === key} onClick={() => onFilterChange(key)}>
+            {name}<span>{counts[key]}</span>
+          </button>
+        ))}
       </div>
 
       {visible.length === 0 ? (
@@ -794,9 +939,7 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
               const minYears = gap?.minYears ?? requirement.experience?.minYears ?? null;
               const workYears = roundYears(gap?.actualWorkYears ?? match?.actualWorkYears);
               const appliedYears = roundYears(gap?.equivalentAppliedYears ?? match?.equivalentAppliedYears);
-              const nextSteps = actions.length > 0 ? actions.map((action) => action.text).filter(Boolean) : match?.gapNote ? [match.gapNote] : [];
-              const gapCause = gap?.gapCause ?? actions.find((action) => action.gapCause)?.gapCause ?? null;
-              const closure = gap?.closure ?? actions.find((action) => action.closure)?.closure ?? null;
+              const step = actions.length > 0 ? stepByRequirement.get(requirement.id) : null;
               return (
                 <tr
                   key={requirement.id}
@@ -819,7 +962,7 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
                       {gap?.compensated && <Pill tone="info" icon={Scale} title={copy.offsetHint}>{copy.offset}</Pill>}
                     </div>
                     {minYears !== null && workYears !== null && <p className="matrix__years">{copy.yearsLine(workYears, appliedYears, minYears)}</p>}
-                    {match?.rationale && <p className="matrix__rationale">{match.rationale}</p>}
+                    {match?.rationale && <p className="matrix__rationale"><span className="matrix__label">{copy.assessment}</span>{match.rationale}</p>}
                   </td>
                   <td data-label={copy.colEvidence}>
                     {evidence.length > 0 ? (
@@ -829,14 +972,13 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
                     )}
                   </td>
                   <td data-label={copy.colAction}>
-                    <GapCause cause={gapCause} copy={copy} />
-                    <GapClosure closure={closure} copy={copy} />
-                    {nextSteps.length > 0 ? (
-                      <div className="next-step">
-                        {nextSteps.map((text) => (
-                          <p key={text}><ArrowRight className="next-step__icon" size={14} strokeWidth={2.25} aria-hidden="true" />{text}</p>
-                        ))}
-                      </div>
+                    {step ? (
+                      // The cause, closure, and gap note live once, in the action plan.
+                      <a className="step-ref" href={`#${stepAnchor(requirement.id)}`} onClick={(event) => onViewStep(event, requirement.id)}>
+                        {copy.seeStep(step)}<ArrowUpRight size={13} aria-hidden="true" />
+                      </a>
+                    ) : match?.gapNote ? (
+                      <div className="next-step"><p><ArrowRight className="next-step__icon" size={14} strokeWidth={2.25} aria-hidden="true" />{match.gapNote}</p></div>
                     ) : (
                       <p className="matrix__none">{copy.noAction}</p>
                     )}
@@ -847,30 +989,57 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
           </tbody>
         </table>
       )}
-    </section>
+    </div>
+  );
+}
+
+function PostingDetails({ details, copy }) {
+  return (
+    <ul className="posting-details">
+      {details.map((detail) => (
+        <li key={detail.requirementId}>
+          <span className="posting-details__kind">{copy.postingDetailKinds[detail.kind] ?? detail.kind}</span>
+          <strong dir="auto">{detail.text}</strong>
+          {detail.postingSnippet && <p className="matrix__snippet"><span>{copy.postingSays}</span><q dir="auto">{detail.postingSnippet}</q></p>}
+        </li>
+      ))}
+    </ul>
   );
 }
 
 export function Report({ report, source, response, language, onExitSample }) {
   const ar = language === "ar";
   const copy = COPY[ar ? "ar" : "en"];
-  const { evaluation, rows, requirementsById, actionItems } = report;
+  const { evaluation, rows, requirementsById, actionItems, postingDetails = [], stepByRequirement = new Map() } = report;
   const [filter, setFilter] = useState("all");
   const [highlightedId, setHighlightedId] = useState(null);
+  const [highlightedStep, setHighlightedStep] = useState(null);
+  // The scorecard opens with the report; the long sections open on demand or from a link.
+  const [openSections, setOpenSections] = useState({ scorecard: true });
   const screening = evaluation.screeningAssessment;
   const requirementText = (id) => requirementsById.get(id)?.text ?? id;
 
   useEffect(() => {
-    if (!highlightedId) return undefined;
-    const timer = window.setTimeout(() => setHighlightedId(null), 2200);
+    if (!highlightedId && !highlightedStep) return undefined;
+    const timer = window.setTimeout(() => { setHighlightedId(null); setHighlightedStep(null); }, 2200);
     return () => window.clearTimeout(timer);
-  }, [highlightedId]);
+  }, [highlightedId, highlightedStep]);
 
+  const toggleSection = (id, isOpen) => setOpenSections((current) => (Boolean(current[id]) === isOpen ? current : { ...current, [id]: isOpen }));
+  const reveal = (section, anchor) => {
+    setOpenSections((current) => ({ ...current, [section]: true }));
+    window.requestAnimationFrame(() => document.getElementById(anchor)?.scrollIntoView({ behavior: "smooth", block: "center" }));
+  };
   const viewRequirement = (event, requirementId) => {
     event.preventDefault();
     setFilter("all");
     setHighlightedId(requirementId);
-    window.requestAnimationFrame(() => document.getElementById(rowAnchor(requirementId))?.scrollIntoView({ behavior: "smooth", block: "center" }));
+    reveal("matrix", rowAnchor(requirementId));
+  };
+  const viewStep = (event, requirementId) => {
+    event.preventDefault();
+    setHighlightedStep(requirementId);
+    reveal("actions", stepAnchor(requirementId));
   };
 
   return (
@@ -884,16 +1053,20 @@ export function Report({ report, source, response, language, onExitSample }) {
       {source === "live" && response?.idempotentReplay && <p className="notice" role="note"><RotateCcw size={16} aria-hidden="true" />{copy.replayNote}</p>}
       {source === "live" && evaluation.language && evaluation.language !== language && <p className="notice" role="note"><CircleHelp size={16} aria-hidden="true" />{copy.languageNote}</p>}
 
-      <VerdictHero evaluation={evaluation} rows={rows} requirementText={requirementText} language={language} copy={copy} />
+      <VerdictHero
+        evaluation={evaluation}
+        rows={rows}
+        actionItems={actionItems}
+        stepByRequirement={stepByRequirement}
+        requirementText={requirementText}
+        language={language}
+        copy={copy}
+        onViewStep={viewStep}
+      />
 
-      <section className="panel" aria-labelledby="dimensions-title">
-        <div className="panel__heading">
-          <span className="panel__icon" aria-hidden="true"><Gauge size={18} /></span>
-          <div>
-            <h2 id="dimensions-title">{copy.dimensionsTitle}</h2>
-            <p>{copy.dimensionsHint}</p>
-          </div>
-        </div>
+      <CompanyResearch copy={copy} />
+
+      <ReportSection id="scorecard" icon={Gauge} title={copy.dimensionsTitle} hint={copy.dimensionsHint} open={Boolean(openSections.scorecard)} onToggle={toggleSection}>
         <DimensionsGrid evaluation={evaluation} rows={rows} language={language} />
         {screening?.status && (
           <div className="screening-strip">
@@ -905,11 +1078,30 @@ export function Report({ report, source, response, language, onExitSample }) {
           </div>
         )}
         {evaluation.policy?.calibrationStatus === "PROVISIONAL" && <p className="fine-print">{copy.provisional}</p>}
-      </section>
+      </ReportSection>
 
-      <ActionPlan actionItems={actionItems} requirementText={requirementText} language={language} copy={copy} onViewRequirement={viewRequirement} />
+      <ReportSection id="actions" icon={Lightbulb} title={copy.actionsTitle} hint={copy.actionsHint} open={Boolean(openSections.actions)} onToggle={toggleSection}>
+        <ActionPlan actionItems={actionItems} requirementText={requirementText} language={language} copy={copy} onViewRequirement={viewRequirement} highlightedStep={highlightedStep} />
+      </ReportSection>
 
-      <GapMatrix rows={rows} language={language} copy={copy} filter={filter} onFilterChange={setFilter} highlightedId={highlightedId} />
+      <ReportSection id="matrix" icon={Layers} title={copy.matrixTitle} hint={copy.matrixHint} open={Boolean(openSections.matrix)} onToggle={toggleSection}>
+        <GapMatrix
+          rows={rows}
+          language={language}
+          copy={copy}
+          filter={filter}
+          onFilterChange={setFilter}
+          highlightedId={highlightedId}
+          stepByRequirement={stepByRequirement}
+          onViewStep={viewStep}
+        />
+      </ReportSection>
+
+      {postingDetails.length > 0 && (
+        <ReportSection id="posting" icon={ClipboardList} title={copy.postingDetailsTitle} hint={copy.postingDetailsHint} open={Boolean(openSections.posting)} onToggle={toggleSection}>
+          <PostingDetails details={postingDetails} copy={copy} />
+        </ReportSection>
+      )}
     </div>
   );
 }
