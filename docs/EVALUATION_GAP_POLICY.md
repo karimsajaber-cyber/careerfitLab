@@ -10,9 +10,24 @@ Everything here is deterministic. It's computed in `evaluationDecisionCore.ts` /
 |---|---|---|
 | `gapCause` | Why does the gap exist? (years requirements only) | `WORK_UNDATED`, `WORK_DOMAIN_NOT_NAMED`, `WORK_TOO_SHORT`, `APPLIED_ONLY` |
 | `closure.defensibility` | Can the candidate argue it **today** with existing proof? | `DEFENSIBLE` (approved compensation), `ARGUABLE` (Cycle 2 graded it transferable / compensable with real proof, but it is below the policy), `NOT_DEFENSIBLE` |
-| `closure.path` + `learnable` | What actually closes it, and can learning close it? | `PROFILE_UPDATE` (state something true), `SKILL_BUILDING` (learnable), `CREDENTIAL` (learnable, slow), `EXPERIENCE_TIME` (**not** learnable: only time in a role), `NOT_CLOSEABLE` (proven barrier, personal circumstance, or Cycle 2 `NON_BRIDGEABLE`) |
+| `closure.path` + `learnable` | What actually closes it, and can learning close it? | `PROFILE_UPDATE` (state something true), `SKILL_BUILDING` (learnable), `CREDENTIAL` (learnable, slow), `EXPERIENCE_TIME` (**not** learnable: only time in a role), `NOT_CLOSEABLE` (a proven barrier, or a personal circumstance: category `location` / `eligibility`, or `self_declaration` evidence) |
 
 Both `closure` and `gapCause` appear on every `gapAnalysis` entry and action item. Results stored before this change don't have them; the UI shows nothing for them.
+
+**Cycle 2 `NON_BRIDGEABLE` is not "unlearnable".** It means short, targeted effort won't close the gap before applying. For a skill, tool, language, or duty the path stays `SKILL_BUILDING` (`learnable: true`), on the next slower estimate: MINOR uses the MODERATE range, MODERATE the CRITICAL range. Only personal circumstances and proven barriers are `NOT_CLOSEABLE`. The readiness dimension still reads `NON_BRIDGEABLE` directly, so decisions without a window are unchanged.
+
+**Closure text says what the profile actually shows** when a gap is `NOT_DEFENSIBLE`:
+
+| Evidence on the gap | Opening sentence |
+|---|---|
+| status `UNKNOWN` | "Your profile doesn't say either way: this is unconfirmed, not a proven gap." |
+| cited, none substantiated | "Your profile mentions this, but doesn't show it in use yet." (then: describe a real example) |
+| some substantiated evidence | "Your profile shows part of this, but not enough to argue it yet." |
+| nothing cited | "Nothing in your profile argues for this yet." |
+
+The headline counts `UNKNOWN` items as details to confirm, separately from gaps that need work. All counts agree in number ("1 more year", "1 day left"); Arabic uses the dual and the 3–10 plural.
+
+**Posting details are not requirements.** Cycle 1 is told not to return pay offered, number of openings, the deadline, or how to apply. As a deterministic backstop, Cycle 3 sets aside a non-barrier `other` requirement whose text or excerpt names one of these, and lists it verbatim in `result.postingDetails` (`PAY_OFFERED`, `OPENINGS`, `DEADLINE`, `APPLICATION_METHOD`). Such a line takes no part in any score, gap, reason, strength, screening check, or linked evidence. The grounding check re-derives the list, and rejects a result where a posting detail appears in any of those. A barrier is never reclassified, so a real exclusion stays with Eligibility.
 
 ## 2. Time-to-close vs. the application window
 
@@ -23,7 +38,7 @@ Both `closure` and `gapCause` appear on every `gapAnalysis` entry and action ite
 | Path | Days |
 |---|---|
 | `PROFILE_UPDATE` | 0–2 |
-| `SKILL_BUILDING` | MINOR 7–21 · MODERATE 21–60 · CRITICAL 60–180 · language proficiency 90–365 |
+| `SKILL_BUILDING` | MINOR 7–21 · MODERATE 21–60 · CRITICAL 60–180 · language proficiency 90–365 (Cycle 2 `NON_BRIDGEABLE`: one severity slower) |
 | `CREDENTIAL` | certification 30–180 · license 90–365 · high school 180–730 · diploma 365–730 · bachelor 1095–1460 · master 365–730 · doctorate 1095–1825 |
 | `EXPERIENCE_TIME` | verified shortfall in years × 365 |
 | `NOT_CLOSEABLE` | none |

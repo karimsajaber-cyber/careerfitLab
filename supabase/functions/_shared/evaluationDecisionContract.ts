@@ -258,12 +258,14 @@ export type ExperienceGapCause = {
  * learned at all:
  *   PROFILE_UPDATE  — information to state (dates, the domain, a condition,
  *                     a described use): only if it is true;
- *   SKILL_BUILDING  — a skill, tool, or language to learn and show (learnable);
+ *   SKILL_BUILDING  — a skill, tool, language, or duty to learn and show
+ *                     (learnable); one Cycle 2 graded NON_BRIDGEABLE is still
+ *                     learnable, on the next slower estimate;
  *   CREDENTIAL      — a certificate / license / degree to obtain (learnable, slow);
  *   EXPERIENCE_TIME — missing years: only time in such a role closes it;
  *                     study cannot compress it (not learnable);
- *   NOT_CLOSEABLE   — a proven barrier, a personal circumstance, or a gap
- *                     Cycle 2 graded NON_BRIDGEABLE.
+ *   NOT_CLOSEABLE   — a proven barrier, or a personal circumstance (location,
+ *                     work authorization, any self-declared condition).
  */
 export const GAP_DEFENSIBILITIES = ["DEFENSIBLE", "ARGUABLE", "NOT_DEFENSIBLE"] as const;
 export type GapDefensibility = (typeof GAP_DEFENSIBILITIES)[number];
@@ -445,6 +447,24 @@ export type EvaluationDecisionResult = {
   linkedEvidence: LinkedEvidence[];
   /** Absent in older results. */
   applicationWindow?: ApplicationWindowAssessment;
+  /**
+   * Absent in older results. Lines Cycle 1 returned that describe the posting,
+   * not the candidate (pay offered, openings, deadline, how to apply). They are
+   * shown as posting facts and take no part in any score, gap, or reason.
+   */
+  postingDetails?: PostingDetail[];
+};
+
+/** What a posting detail describes. */
+export const POSTING_DETAIL_KINDS = ["PAY_OFFERED", "OPENINGS", "DEADLINE", "APPLICATION_METHOD"] as const;
+export type PostingDetailKind = (typeof POSTING_DETAIL_KINDS)[number];
+
+export type PostingDetail = {
+  requirementId: string;
+  kind: PostingDetailKind;
+  /** The Cycle 1 requirement text and its verbatim posting excerpt, unchanged. */
+  text: string;
+  postingSnippet: string;
 };
 
 // ---------------------------------------------------------------------------
