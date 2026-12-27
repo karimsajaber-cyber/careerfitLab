@@ -902,7 +902,9 @@ export function evaluateReadiness(
 ): ReadinessDimension {
   const compensated = new Set(competitiveness.compensations.map((item) => item.requirementId));
   const gaps = assessed.filter(isGap);
-  const open = gaps.filter((entry) => !compensated.has(entry.requirement.id));
+  // Not stated is missing information, not a missing capability: an UNKNOWN item adds no
+  // gap load and is never a critical gap. It still blocks READY_NOW (unknownMandatory below).
+  const open = gaps.filter((entry) => !compensated.has(entry.requirement.id) && entry.match.status !== "UNKNOWN");
   const load = fit.assessedWeight
     ? open.reduce((sum, entry) => sum + entry.requirement.weight * P.severityLoad[entry.match.gapSeverity], 0) / fit.assessedWeight
     : 0;
@@ -1264,7 +1266,8 @@ function buildReasons(
   const compensatedIds = new Set(readiness.compensatedGapIds);
   const openSevere = all
     .filter((entry) => !isDisqualifier(entry.requirement) && isGap(entry) && !compensatedIds.has(entry.requirement.id))
-    .filter((entry) => entry.match.gapSeverity === "MODERATE" || entry.match.gapSeverity === "CRITICAL")
+    // UNKNOWN is a detail to confirm, never listed as an open gap.
+    .filter((entry) => entry.match.status !== "UNKNOWN" && (entry.match.gapSeverity === "MODERATE" || entry.match.gapSeverity === "CRITICAL"))
     .map((entry) => entry.requirement.id);
   if (readiness.gapLoad >= P.significantGapLoad) add("HIGH_GAP_LOAD", openSevere);
   if (fit.band === "LOW") add("LOW_FIT", openSevere);
