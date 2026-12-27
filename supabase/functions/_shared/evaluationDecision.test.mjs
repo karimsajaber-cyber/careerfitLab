@@ -1213,5 +1213,59 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.ok(m.findGroundingViolations(smuggled, withDetail.input.requirementParseResult.requirements, withDetail.input.evidence.evidence, withDetail.input.matches.matches).includes("postingDetails:req_5:assessed"));
 }
 
+// ---------------------------------------------------------------------------
+// Regression: UNKNOWN (not stated) is missing information, never a missing
+// capability. It adds no readiness gap load, is never a critical gap, is never
+// listed by HIGH_GAP_LOAD / LOW_FIT / CRITICAL_GAP, and still blocks APPLY_NOW.
+// ---------------------------------------------------------------------------
+{
+  const GAP_LIST_REASONS = ["HIGH_GAP_LOAD", "LOW_FIT", "CRITICAL_GAP"];
+  const unknownIds = (result, input) => new Set(input.matches.matches.filter((match) => match.status === "UNKNOWN").map((match) => match.requirementId));
+  const assertUnknownNotAGap = ({ input, result }, label) => {
+    const unknown = unknownIds(result, input);
+    assert.ok(!result.readiness.criticalGapIds.some((id) => unknown.has(id)), `${label}: UNKNOWN counted as a critical gap`);
+    for (const reason of result.decision.reasons.filter((r) => GAP_LIST_REASONS.includes(r.code))) {
+      assert.ok(!reason.requirementIds.some((id) => unknown.has(id)), `${label}: ${reason.code} lists an UNKNOWN item`);
+    }
+  };
+
+  // The switcher leaves "Fluent English and Arabic" (req_4, MANDATORY) unstated.
+  const moderate = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE);
+  assert.equal(moderate.input.matches.matches.find((m) => m.requirementId === "req_4").status, "UNKNOWN");
+  assertUnknownNotAGap(moderate, "MODERATE unknown");
+  // Its severity cannot move the gap load or the critical list: it adds nothing to either.
+  const critical = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, { matchOverrides: { req_4: { gapSeverity: "CRITICAL" } } });
+  assertUnknownNotAGap(critical, "CRITICAL unknown");
+  assert.equal(critical.result.readiness.gapLoad, moderate.result.readiness.gapLoad, "UNKNOWN adds no readiness gap load");
+  assert.deepEqual(critical.result.readiness.criticalGapIds, moderate.result.readiness.criticalGapIds);
+  // It is still something to confirm: listed as an action to clarify, and counted as such in the headline.
+  assert.equal(moderate.result.decision.actionItems.find((item) => item.requirementId === "req_4").kind, "CLARIFY");
+
+  // Every fixture pairing in this suite holds the same rule.
+  for (const [job, candidate, label] of [
+    [ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, "ME candidate"],
+    [ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, "switcher"],
+    [ENGLISH_FRONTEND_DEVELOPER, ENGLISH_PROJECT_BUILDER_CANDIDATE, "builder"],
+    [ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, "Arabic accountant"],
+    [ARABIC_ACCOUNTANT, ARABIC_CLAIMED_ONLY_CANDIDATE, "Arabic claimed-only"],
+  ]) assertUnknownNotAGap(evaluate(job, candidate), label);
+
+  // Still blocks APPLY_NOW: a strong profile with one unstated must-have is not READY_NOW.
+  const strong = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE).result;
+  assert.equal(strong.decision.decision, "APPLY_NOW");
+  const unstated = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, {
+    matchOverrides: {
+      req_3: {
+        status: "UNKNOWN", matchedEvidenceIds: [], requirementSpecificStrength: "NONE", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE",
+        rationale: "The profile does not mention KoboToolbox or ODK.", gapNote: "State whether you have used KoboToolbox or ODK.",
+      },
+    },
+  });
+  assertUnknownNotAGap(unstated, "strong + unstated must-have");
+  assert.equal(unstated.result.readiness.gapLoad, 0, "the only open item is unstated: no gap load");
+  assert.notEqual(unstated.result.readiness.status, "READY_NOW");
+  assert.notEqual(unstated.result.decision.decision, "APPLY_NOW", "an unstated must-have still blocks APPLY_NOW");
+}
+
 await rm(dir, { recursive: true, force: true });
 console.log("evaluation decision tests passed");

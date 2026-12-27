@@ -25,7 +25,7 @@ Both `closure` and `gapCause` appear on every `gapAnalysis` entry and action ite
 | some substantiated evidence | "Your profile shows part of this, but not enough to argue it yet." |
 | nothing cited | "Nothing in your profile argues for this yet." |
 
-The headline counts `UNKNOWN` items as details to confirm, separately from gaps that need work. All counts agree in number ("1 more year", "1 day left"); Arabic uses the dual and the 3–10 plural.
+The headline counts `UNKNOWN` items as details to confirm, separately from gaps that need work. Readiness follows the same rule: an `UNKNOWN` item adds no gap load, is never a critical gap, and is never listed by `HIGH_GAP_LOAD` / `LOW_FIT` / `CRITICAL_GAP`. It still blocks `READY_NOW` / `APPLY_NOW` when it is MANDATORY. Fit still credits it 0 (the profile does not show it), so it can lower Fit coverage. All counts agree in number ("1 more year", "1 day left"); Arabic uses the dual and the 3–10 plural.
 
 **Posting details are not requirements.** Cycle 1 is told not to return pay offered, number of openings, the deadline, or how to apply. As a deterministic backstop, Cycle 3 sets aside a non-barrier `other` requirement whose text or excerpt names one of these, and lists it verbatim in `result.postingDetails` (`PAY_OFFERED`, `OPENINGS`, `DEADLINE`, `APPLICATION_METHOD`). Such a line takes no part in any score, gap, reason, strength, screening check, or linked evidence. The grounding check re-derives the list, and rejects a result where a posting detail appears in any of those. A barrier is never reclassified, so a real exclusion stays with Eligibility.
 
