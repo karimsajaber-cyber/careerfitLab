@@ -63,14 +63,14 @@ const evaluate = (job, candidate, options) => {
   return { input, result: outcome.result };
 };
 
-const RESULT_KEYS = ["contractVersion", "language", "policy", "experienceAsOf", "eligibility", "fit", "competitiveness", "readiness", "screeningAssessment", "gapAnalysis", "decision", "linkedEvidence", "applicationWindow"];
+const RESULT_KEYS = ["contractVersion", "language", "policy", "experienceAsOf", "eligibility", "fit", "competitiveness", "readiness", "screeningAssessment", "gapAnalysis", "decision", "linkedEvidence", "applicationWindow", "postingDetails"];
 
 /** Every id in the output must trace back to the inputs; checked on every result. */
 function assertGrounded({ input, result }) {
   const requirementsById = new Map(input.requirementParseResult.requirements.map((r) => [r.id, r]));
   const matchById = new Map(input.matches.matches.map((match) => [match.requirementId, match]));
   const evidenceById = new Map(input.evidence.evidence.map((item) => [item.id, item]));
-  assert.deepEqual(m.findGroundingViolations(result, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches), []);
+  assert.deepEqual(m.findGroundingViolations(result, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches, input.jobDescription), []);
   assert.deepEqual(Object.keys(result), RESULT_KEYS, "the structured JSON bundles every dimension");
   assert.deepEqual(JSON.parse(JSON.stringify(result)), result, "plain JSON: no undefined, functions, or NaN");
 
@@ -486,7 +486,7 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.deepEqual(ar.competitiveness.compensations.map((c) => [c.requirementId, c.basis, c.effectiveYears]), [["req_2", "APPLIED_EXPERIENCE", 1.7708]]);
   assert.deepEqual([causeOf(ar, "req_2").code, causeOf(ar, "req_2").evidenceIds], ["WORK_DOMAIN_NOT_NAMED", ["ev_1"]], "only the cited work entry");
   assert.deepEqual(actionCauseOf(ar, "req_2"), causeOf(ar, "req_2"), "the action item carries the same cause");
-  assert.match(causeOf(ar, "req_2").text, /يغطي الحد الأدنى من 1 سنة/);
+  assert.match(causeOf(ar, "req_2").text, /يغطي الحد الأدنى من سنة واحدة/);
   assert.match(causeOf(ar, "req_2").text, /\(1\.6 سنة\)/);
   assert.match(causeOf(ar, "req_2").text, /لا تذكر «المحاسبة» صراحةً/);
   const arText = ar.competitiveness.compensations[0].text;
@@ -528,7 +528,7 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   const ar = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE).result;
   const cause = ar.gapAnalysis.find((entry) => entry.requirementId === "req_2").gapCause;
   assert.deepEqual([cause.code, cause.evidenceIds], ["WORK_TOO_SHORT", ["ev_1"]]);
-  assert.match(cause.text, /يُظهر 1\.6 من 2 سنوات/);
+  assert.match(cause.text, /يُظهر 1\.6 من سنتين/);
   const en = evaluate({ ...ARABIC_ACCOUNTANT, language: "en" }, ARABIC_ACCOUNTANT_CANDIDATE).result;
   assert.match(en.gapAnalysis.find((entry) => entry.requirementId === "req_2").gapCause.text, /Your dated work history shows 1\.6 of the 2 years required by “/);
   assert.match(en.competitiveness.compensations[0].text, /offset, but do not meet, the formal years required/);
@@ -541,7 +541,7 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
     const result = evaluate({ ...ARABIC_ACCOUNTANT, language }, ARABIC_ACCOUNTANT_CANDIDATE, withUndated).result;
     const cause = result.gapAnalysis.find((entry) => entry.requirementId === "req_2").gapCause;
     assert.deepEqual([cause.code, cause.evidenceIds], ["WORK_UNDATED", ["ev_2"]], language);
-    assert.match(cause.text, language === "ar" ? /بلا تاريخ بداية ونهاية.*\(1\.6 من 2 سنوات موثّقة\)/ : /has no start and end dates.*\(1\.6 of the 2 required years are verified\)\. Add the dates to that entry\./);
+    assert.match(cause.text, language === "ar" ? /بلا تاريخ بداية ونهاية.*\(1\.6 من سنتين موثّقة\)/ : /has no start and end dates.*\(1\.6 of the 2 required years are verified\)\. Add the dates to that entry\./);
   }
 }
 {
@@ -1027,7 +1027,8 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.match(closureOf(switcher, "req_2").text, /^Nothing in your profile argues for this yet\. Study can't close this: it needs about 3 more years of verified work \(1095 days\)\. That does not fit the 45 days left to apply\.$/);
   // An unstated condition is a profile update, not a skill: closeable in days, if it is true.
   assert.deepEqual(summary(closureOf(switcher, "req_7")), ["NOT_DEFENSIBLE", "PROFILE_UPDATE", false, { min: 0, max: 2 }, "WITHIN_WINDOW"]);
-  assert.match(closureOf(switcher, "req_7").text, /^Nothing in your profile argues for this yet\. If it is true, stating it/);
+  // Not stated is unconfirmed, not a proven gap: the text says so instead of "nothing argues for it".
+  assert.match(closureOf(switcher, "req_7").text, /^Your profile doesn't say either way: this is unconfirmed, not a proven gap\. If it is true, stating it/);
 
   // A compensated gap is defensible and never a window blocker, even when time alone could not close it.
   const compensated = evaluate(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, { applicationWindowDays: 30 }).result;
@@ -1115,6 +1116,240 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   const forged = clone(m.evaluateDecision(input).result);
   forged.applicationWindow.effect = "NONE";
   assert.ok(m.findGroundingViolations(forged, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches).includes("applicationWindow:assessment"));
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1 calibration: closure mapping, evidence-aware wording, counts,
+// unknown vs. gap, and posting details kept out of every assessment.
+// ---------------------------------------------------------------------------
+{
+  const closureOf = (result, id) => result.gapAnalysis.find((entry) => entry.requirementId === id).closure;
+  const summary = (closure) => [closure.defensibility, closure.path, closure.learnable, closure.estimatedDays, closure.windowFit];
+
+  // NON_BRIDGEABLE on a skill or tool means "not with short effort", never "unlearnable":
+  // still SKILL_BUILDING, on the next slower estimate (MINOR -> the MODERATE range).
+  const slowSkill = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, {
+    matchOverrides: { req_5: { gapResolution: "NON_BRIDGEABLE" } },
+  }).result;
+  assert.deepEqual(summary(closureOf(slowSkill, "req_5")), ["NOT_DEFENSIBLE", "SKILL_BUILDING", true, { min: 21, max: 60 }, "NO_WINDOW"]);
+  assert.match(closureOf(slowSkill, "req_5").text, /^Nothing in your profile argues for this yet\. Learnable, but not with short effort: about 21–60 days/);
+  const bridgeable = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE).result;
+  assert.deepEqual(summary(closureOf(bridgeable, "req_5")), ["NOT_DEFENSIBLE", "SKILL_BUILDING", true, { min: 7, max: 21 }, "NO_WINDOW"]);
+  assert.match(closureOf(bridgeable, "req_5").text, /Learnable: about 7–21 days/);
+  // The NON_BRIDGEABLE reason now says what Cycle 2 judged, not that learning can't close it.
+  const slowReason = slowSkill.decision.reasons.find((reason) => reason.code === "NON_BRIDGEABLE_GAP");
+  if (slowReason) assert.match(slowReason.text, /^Gaps that short, targeted effort won't close before applying: /);
+  // With a window, the slow estimate is compared, not treated as never closeable.
+  const slowWindowed = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, {
+    matchOverrides: { req_5: { gapResolution: "NON_BRIDGEABLE" } },
+    applicationWindowDays: 90,
+  }).result;
+  assert.equal(closureOf(slowWindowed, "req_5").windowFit, "WITHIN_WINDOW");
+
+  // A personal circumstance stays not closeable whatever Cycle 2 graded: it is stated, never learned.
+  const located = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, {
+    requirementOverrides: { req_5: { category: "location" } },
+  }).result;
+  assert.deepEqual(summary(closureOf(located, "req_5")), ["NOT_DEFENSIBLE", "NOT_CLOSEABLE", false, null, "NOT_CLOSEABLE"]);
+  assert.match(closureOf(located, "req_5").text, /personal circumstance or a fixed condition, not something learning closes\.$/);
+
+  // Cited but only claimed: the text names the claim instead of saying nothing argues for it.
+  const claimed = evaluate(ENGLISH_FRONTEND_DEVELOPER, ENGLISH_PROJECT_BUILDER_CANDIDATE).result;
+  assert.match(closureOf(claimed, "req_5").text, /^Your profile mentions this, but doesn't show it in use yet\. If you have used it, describing a real example in your profile closes this quickly \(within about 2 days\)\.$/);
+  const claimedAr = evaluate(ARABIC_ACCOUNTANT, ARABIC_CLAIMED_ONLY_CANDIDATE).result;
+  for (const entry of claimedAr.gapAnalysis.filter((item) => item.status !== "UNKNOWN" && item.linkedEvidenceIds.length)) {
+    assert.doesNotMatch(entry.closure.text, /^لا شيء في ملفك يدعم/, `${entry.requirementId}: cited evidence is never described as nothing`);
+  }
+
+  // Counts agree in number: "1 more year", "1 day left".
+  const oneYear = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, {
+    requirementOverrides: { req_2: { experience: { minYears: 1, experienceType: "PROFESSIONAL", domain: "M&E on donor-funded projects" } } },
+    applicationWindowDays: 1,
+  }).result;
+  assert.match(closureOf(oneYear, "req_2").text, /it needs about 1 more year of verified work \(365 days\)\. That does not fit the 1 day left to apply\.$/);
+  assert.doesNotMatch(JSON.stringify(oneYear), /\b1 (years|days)\b|\(s\)/);
+
+  // Unknown is not a gap: the IMPROVE_FIRST headline counts details to confirm apart from gaps.
+  const split = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE).result;
+  assert.equal(split.decision.decision, "IMPROVE_FIRST");
+  const open = split.decision.actionItems.filter((item) => item.priority !== "DISQUALIFIER" && !item.compensated);
+  const unknownCount = open.filter((item) => item.status === "UNKNOWN").length;
+  assert.ok(unknownCount > 0);
+  const workCount = open.length - unknownCount;
+  assert.equal(
+    split.decision.headline,
+    `Improve first: ${workCount} of the job's requirements ${workCount === 1 ? "needs" : "need"} work before you apply; ${unknownCount} more ${unknownCount === 1 ? "needs" : "need"} confirming in your profile.`,
+  );
+
+  // A Cycle 1 "other" requirement that is a posting detail is set aside from every
+  // assessment and still listed, by its excerpt, with the requirement it accounts for.
+  const salary = { category: "other", text: "Salary: 900 USD per month" };
+  const withDetail = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { requirementOverrides: { req_5: salary } });
+  const detail = withDetail.result;
+  const req5 = withDetail.input.requirementParseResult.requirements.find((r) => r.id === "req_5");
+  assert.deepEqual(detail.postingDetails, [{ kind: "PAY_OFFERED", text: req5.sourceSnippet, requirementIds: ["req_5"] }]);
+  const mentioned = JSON.stringify([detail.gapAnalysis, detail.decision, detail.linkedEvidence, detail.screeningAssessment, detail.competitiveness]);
+  assert.doesNotMatch(mentioned, /"req_5"/);
+  const withoutDetail = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { requirementOverrides: { req_5: { priority: "NICE_TO_HAVE" } } }).result;
+  assert.equal(withoutDetail.postingDetails.length, 0);
+  assert.equal(detail.fit.niceToHaveCoverage, null, "the only nice-to-have was a posting detail: no coverage to report");
+  assert.notEqual(withoutDetail.fit.niceToHaveCoverage, null);
+  for (const [kind, text] of [["OPENINGS", "3 open positions"], ["DEADLINE", "Applications close on 30 January"], ["APPLICATION_METHOD", "Send your CV to the HR office"]]) {
+    const result = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { requirementOverrides: { req_5: { category: "other", text } } }).result;
+    assert.equal(result.postingDetails[0]?.kind, kind, text);
+  }
+  // Only "other" lines, and never a barrier: a real requirement is never hidden.
+  assert.equal(evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { requirementOverrides: { req_5: { text: "Salary: 900 USD per month" } } }).result.postingDetails.length, 0);
+  const barrier = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, { requirementOverrides: { req_7: { category: "other", text: "Send your CV; only Gaza Strip residents" } } }).result;
+  assert.equal(barrier.postingDetails.length, 0);
+  assert.ok(barrier.eligibility.unresolvedRequirementIds.includes("req_7"));
+
+  // Grounding: a set-aside requirement can be neither dropped from the list nor smuggled into a gap.
+  const groundingOf = (result) => m.findGroundingViolations(result, withDetail.input.requirementParseResult.requirements, withDetail.input.evidence.evidence, withDetail.input.matches.matches, withDetail.input.jobDescription);
+  const forged = clone(detail);
+  forged.postingDetails = [];
+  assert.ok(groundingOf(forged).includes("postingDetails:requirements"));
+  const smuggled = clone(detail);
+  smuggled.decision.reasons.push({ code: "TARGETED_GAPS", requirementIds: ["req_5"], evidenceIds: [], text: "x" });
+  assert.ok(groundingOf(smuggled).includes("postingDetails:req_5:assessed"));
+}
+
+// ---------------------------------------------------------------------------
+// Posting details read word for word from the posting, with no AI step: shown
+// even when Cycle 1 leaves them out (as the prompt asks), never scored.
+// ---------------------------------------------------------------------------
+{
+  const META_LINES = [
+    "Salary: 900–1,200 USD per month",
+    "Application deadline: 15 January 2027",
+    "- To apply, send your CV to careers@example.com",
+    "3 open positions",
+    "Comfortable in a deadline-driven environment.",
+  ];
+  const withMeta = { ...ENGLISH_ME_OFFICER, jobDescription: `${ENGLISH_ME_OFFICER.jobDescription}\n\n${META_LINES.join("\n")}` };
+  const base = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE).result;
+  const meta = evaluate(withMeta, ENGLISH_STRONG_ME_CANDIDATE);
+  // Cycle 1 returned none of these lines; every one that names the posting is still listed, verbatim, in posting order.
+  assert.deepEqual(meta.result.postingDetails, [
+    { kind: "PAY_OFFERED", text: "Salary: 900–1,200 USD per month", requirementIds: [] },
+    { kind: "DEADLINE", text: "Application deadline: 15 January 2027", requirementIds: [] },
+    { kind: "APPLICATION_METHOD", text: "To apply, send your CV to careers@example.com", requirementIds: [] },
+    { kind: "OPENINGS", text: "3 open positions", requirementIds: [] },
+  ], "a deadline-driven duty is not a deadline");
+  for (const item of meta.result.postingDetails) assert.ok(withMeta.jobDescription.includes(item.text), "the employer's words");
+  // They change nothing else: every score, gap, reason, and the decision are identical.
+  const { postingDetails: _ignored, ...rest } = meta.result;
+  const { postingDetails: _none, ...baseRest } = base;
+  assert.deepEqual(rest, baseRest);
+
+  // The controlled-run posting of 2026-12-28 (requirements returned without these lines).
+  const VERIFY_POSTING = [
+    "Frontend Developer (React) — Remote",
+    "Salary: 900–1,200 USD per month",
+    "Application deadline: 15 January 2027",
+    "To apply, send your CV to careers@example.com",
+    "",
+    "Requirements:",
+    "- At least 2 years of experience building web applications with React and TypeScript.",
+    "- Must be available to work UTC+2 business hours.",
+    "Familiarity with automated testing is a plus.",
+  ].join("\n");
+  assert.deepEqual(m.extractPostingDetails(VERIFY_POSTING, []).map((item) => [item.kind, item.text]), [
+    ["PAY_OFFERED", "Salary: 900–1,200 USD per month"],
+    ["DEADLINE", "Application deadline: 15 January 2027"],
+    ["APPLICATION_METHOD", "To apply, send your CV to careers@example.com"],
+  ]);
+
+  // A line Cycle 1 read as a requirement about the candidate stays a requirement, never a posting detail.
+  const ACCOUNTANT = "Accountant\nPrepare monthly salary and payroll reports for the finance team.\nSalary: 700 USD per month";
+  const payroll = { id: "req_1", category: "skill", priority: "MANDATORY", text: "Payroll reporting", sourceSnippet: "Prepare monthly salary and payroll reports for the finance team." };
+  assert.deepEqual(m.extractPostingDetails(ACCOUNTANT, [payroll]).map((item) => item.text), ["Salary: 700 USD per month"]);
+
+  // Grounding re-derives the list from the posting and checks every line word for word.
+  const groundingOf = (result) => m.findGroundingViolations(result, meta.input.requirementParseResult.requirements, meta.input.evidence.evidence, meta.input.matches.matches, meta.input.jobDescription);
+  assert.deepEqual(groundingOf(meta.result), []);
+  const dropped = clone(meta.result);
+  dropped.postingDetails = dropped.postingDetails.slice(1);
+  assert.ok(groundingOf(dropped).includes("postingDetails"));
+  const invented = clone(meta.result);
+  invented.postingDetails[0].text = "Salary: 5,000 USD per month";
+  assert.ok(groundingOf(invented).includes("postingDetails:not_verbatim"));
+}
+
+// ---------------------------------------------------------------------------
+// Headline: "Apply with conditions" counts gaps to address apart from details to confirm.
+// ---------------------------------------------------------------------------
+{
+  const UNSTATED_KOBO = {
+    status: "UNKNOWN", matchedEvidenceIds: [], requirementSpecificStrength: "NONE", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE",
+    rationale: "The profile does not mention KoboToolbox or ODK.", gapNote: "State whether you have used KoboToolbox or ODK.",
+  };
+  const onlyUnstated = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { matchOverrides: { req_3: UNSTATED_KOBO } }).result;
+  assert.equal(onlyUnstated.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.equal(onlyUnstated.decision.headline, "You can apply once you confirm 1 detail in your profile.");
+
+  const powerBiPartial = {
+    status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "MODERATE", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE",
+    rationale: "Power BI appears in a project only.", gapNote: "Describe a Power BI dashboard you built.",
+  };
+  const mixed = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { matchOverrides: { req_3: UNSTATED_KOBO, req_5: powerBiPartial } }).result;
+  assert.equal(mixed.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.equal(mixed.decision.headline, "You can apply; address 1 gap in your application and confirm 1 detail in your profile.");
+  assert.doesNotMatch(mixed.decision.headline, /2 gaps/, "the unstated item is never counted as a gap");
+}
+
+// ---------------------------------------------------------------------------
+// Regression: UNKNOWN (not stated) is missing information, never a missing
+// capability. It adds no readiness gap load, is never a critical gap, is never
+// listed by HIGH_GAP_LOAD / LOW_FIT / CRITICAL_GAP, and still blocks APPLY_NOW.
+// ---------------------------------------------------------------------------
+{
+  const GAP_LIST_REASONS = ["HIGH_GAP_LOAD", "LOW_FIT", "CRITICAL_GAP"];
+  const unknownIds = (result, input) => new Set(input.matches.matches.filter((match) => match.status === "UNKNOWN").map((match) => match.requirementId));
+  const assertUnknownNotAGap = ({ input, result }, label) => {
+    const unknown = unknownIds(result, input);
+    assert.ok(!result.readiness.criticalGapIds.some((id) => unknown.has(id)), `${label}: UNKNOWN counted as a critical gap`);
+    for (const reason of result.decision.reasons.filter((r) => GAP_LIST_REASONS.includes(r.code))) {
+      assert.ok(!reason.requirementIds.some((id) => unknown.has(id)), `${label}: ${reason.code} lists an UNKNOWN item`);
+    }
+  };
+
+  // The switcher leaves "Fluent English and Arabic" (req_4, MANDATORY) unstated.
+  const moderate = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE);
+  assert.equal(moderate.input.matches.matches.find((m) => m.requirementId === "req_4").status, "UNKNOWN");
+  assertUnknownNotAGap(moderate, "MODERATE unknown");
+  // Its severity cannot move the gap load or the critical list: it adds nothing to either.
+  const critical = evaluate(ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, { matchOverrides: { req_4: { gapSeverity: "CRITICAL" } } });
+  assertUnknownNotAGap(critical, "CRITICAL unknown");
+  assert.equal(critical.result.readiness.gapLoad, moderate.result.readiness.gapLoad, "UNKNOWN adds no readiness gap load");
+  assert.deepEqual(critical.result.readiness.criticalGapIds, moderate.result.readiness.criticalGapIds);
+  // It is still something to confirm: listed as an action to clarify, and counted as such in the headline.
+  assert.equal(moderate.result.decision.actionItems.find((item) => item.requirementId === "req_4").kind, "CLARIFY");
+
+  // Every fixture pairing in this suite holds the same rule.
+  for (const [job, candidate, label] of [
+    [ENGLISH_ME_OFFICER, ENGLISH_ME_CANDIDATE, "ME candidate"],
+    [ENGLISH_ME_OFFICER, ENGLISH_CAREER_SWITCHER_CANDIDATE, "switcher"],
+    [ENGLISH_FRONTEND_DEVELOPER, ENGLISH_PROJECT_BUILDER_CANDIDATE, "builder"],
+    [ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE, "Arabic accountant"],
+    [ARABIC_ACCOUNTANT, ARABIC_CLAIMED_ONLY_CANDIDATE, "Arabic claimed-only"],
+  ]) assertUnknownNotAGap(evaluate(job, candidate), label);
+
+  // Still blocks APPLY_NOW: a strong profile with one unstated must-have is not READY_NOW.
+  const strong = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE).result;
+  assert.equal(strong.decision.decision, "APPLY_NOW");
+  const unstated = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, {
+    matchOverrides: {
+      req_3: {
+        status: "UNKNOWN", matchedEvidenceIds: [], requirementSpecificStrength: "NONE", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE",
+        rationale: "The profile does not mention KoboToolbox or ODK.", gapNote: "State whether you have used KoboToolbox or ODK.",
+      },
+    },
+  });
+  assertUnknownNotAGap(unstated, "strong + unstated must-have");
+  assert.equal(unstated.result.readiness.gapLoad, 0, "the only open item is unstated: no gap load");
+  assert.notEqual(unstated.result.readiness.status, "READY_NOW");
+  assert.notEqual(unstated.result.decision.decision, "APPLY_NOW", "an unstated must-have still blocks APPLY_NOW");
 }
 
 await rm(dir, { recursive: true, force: true });
