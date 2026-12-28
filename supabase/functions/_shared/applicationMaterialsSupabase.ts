@@ -96,12 +96,15 @@ export function createSupabaseApplicationMaterialsRepository(client: ServerSupab
       // Ownership is part of the query: another user's evaluation is simply not found.
       const { data, error } = await client
         .from("job_evaluations")
-        .select("id, user_id, status, result, requirements_checkpoint, evidence_checkpoint")
+        .select("id, user_id, status, request_key, result, requirements_checkpoint, evidence_checkpoint")
         .eq("id", evaluationId)
         .eq("user_id", userId)
         .maybeSingle();
       if (error) throw new Error("job evaluation unavailable");
-      return data ? readStoredEvaluationRow(data) : null;
+      // Only normal runs can start a separately billed materials request.
+      // The original column exists even before the scoped testing migration.
+      return data && typeof data.request_key === "string" && /^[0-9a-f]{64}$/.test(data.request_key)
+        ? readStoredEvaluationRow(data) : null;
     },
 
     async beginGeneration({ userId, evaluationId, language, idempotencyKey, requestSha256 }) {

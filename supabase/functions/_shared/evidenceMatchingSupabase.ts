@@ -30,7 +30,7 @@ export function readEvidenceMatchingConfigurationRow(value: unknown): EvidenceMa
   };
 }
 
-export function createSupabaseEvidenceMatchingRepository(client: ServerSupabaseClient): EvidenceMatchingRepository {
+export function createSupabaseEvidenceMatchingRepository(client: ServerSupabaseClient, testPipeline = false): EvidenceMatchingRepository {
   return {
     async readConfiguration() {
       const { data, error } = await client
@@ -39,6 +39,10 @@ export function createSupabaseEvidenceMatchingRepository(client: ServerSupabaseC
         .eq("singleton", true)
         .maybeSingle();
       if (error || !data) throw new Error("evidence matching configuration unavailable");
+      if (testPipeline) {
+        const enabled = data.mode === "test" && data.provider_id === "openrouter_responses" && data.provider_model === "openai/gpt-5-mini";
+        return readEvidenceMatchingConfigurationRow({ ...data, mode: enabled ? "on" : "off" });
+      }
       return readEvidenceMatchingConfigurationRow(data);
     },
 

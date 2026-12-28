@@ -1,5 +1,9 @@
 # Job Evaluation: Production Activation Runbook
 
+For a restricted evaluation with a separate OpenRouter key, follow
+[Isolated AI testing](SCOPED_AI_TESTING.md). The activation steps below
+enable normal access for eligible users. Never use them to enable TEST.
+
 This runbook activates the job evaluation pipeline in production:
 
 - **Cycle 1:** `parse-job-requirements`

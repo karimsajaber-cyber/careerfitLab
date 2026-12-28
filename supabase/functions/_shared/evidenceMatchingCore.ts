@@ -514,7 +514,7 @@ export async function runEvidenceMatchingForUser(
 
   const now = dependencies.now || Date.now;
   const started = now();
-  const { repository, provider } = dependencies;
+  const { repository } = dependencies;
 
   let configuration: EvidenceMatchingConfiguration;
   try {
@@ -524,6 +524,7 @@ export async function runEvidenceMatchingForUser(
   }
   if (configuration.mode !== "on") return { ok: false, reason: "disabled" };
 
+  const { provider } = dependencies;
   let storedProfile: unknown;
   try {
     storedProfile = await bounded(repository.loadProfile(userId), configuration.supportOperationTimeoutMs, "profile_unavailable");

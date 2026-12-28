@@ -219,7 +219,8 @@ export async function orchestrateJobRequirementParse(
     providerId: config.providerId,
     providerModel: config.providerModel,
   };
-  const preflight = dependencies.provider.preflight?.(request);
+  const provider = dependencies.provider;
+  const preflight = provider.preflight?.(request);
   if (preflight) return { ok: false, reason: preflight };
 
   let attemptId: string | null;
@@ -248,7 +249,7 @@ export async function orchestrateJobRequirementParse(
 
   let response: JobParseProviderResponse | null = null;
   try {
-    response = await callProvider(dependencies.provider, request, config.timeoutMs);
+    response = await callProvider(provider, request, config.timeoutMs);
     const result = normalizeProviderResult(response.result, build.input.jobDescription);
     await complete({
       succeeded: true,

@@ -82,12 +82,14 @@ export function createHmacReplaySigner(secret: string): ReplaySigner | null {
 // ---------------------------------------------------------------------------
 // Signed materials. Only hashes go in: the signature never carries content.
 // ---------------------------------------------------------------------------
-export type RequirementsReplayBinding = { userId: string; jobDescriptionSha256: string; requirementParseResult: unknown };
+// Keep the original ON material byte-for-byte. TEST uses distinct signed
+// kinds for both cycles, selected only from the server configuration.
+export type RequirementsReplayBinding = { test: boolean; userId: string; jobDescriptionSha256: string; requirementParseResult: unknown };
 export type EvidenceReplayBinding = RequirementsReplayBinding & { profileSha256: string; candidateEvidence: unknown };
 
 export async function requirementsReplayMaterial(binding: RequirementsReplayBinding) {
   return {
-    kind: "job-requirements",
+    kind: binding.test ? "test:job-requirements" : "job-requirements",
     userId: binding.userId,
     jobDescriptionSha256: binding.jobDescriptionSha256,
     payloadSha256: await canonicalSha256(binding.requirementParseResult),
@@ -96,7 +98,7 @@ export async function requirementsReplayMaterial(binding: RequirementsReplayBind
 
 export async function evidenceReplayMaterial(binding: EvidenceReplayBinding) {
   return {
-    kind: "candidate-evidence",
+    kind: binding.test ? "test:candidate-evidence" : "candidate-evidence",
     userId: binding.userId,
     jobDescriptionSha256: binding.jobDescriptionSha256,
     requirementsSha256: await canonicalSha256(binding.requirementParseResult),

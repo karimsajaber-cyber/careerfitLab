@@ -24,7 +24,7 @@ export function readJobParseConfigurationRow(value: unknown): JobParseConfigurat
   };
 }
 
-export function createSupabaseJobParseRepository(client: ServerSupabaseClient): JobParseRepository {
+export function createSupabaseJobParseRepository(client: ServerSupabaseClient, testPipeline = false): JobParseRepository {
   return {
     async readConfiguration() {
       const { data, error } = await client
@@ -33,6 +33,11 @@ export function createSupabaseJobParseRepository(client: ServerSupabaseClient): 
         .eq("singleton", true)
         .maybeSingle();
       if (error || !data) throw new Error("job parser configuration unavailable");
+      // Standalone callers never opt into TEST. Both switches must agree.
+      if (testPipeline) {
+        const enabled = data.mode === "test" && data.provider_id === "openrouter_responses" && data.provider_model === "openai/gpt-5-mini";
+        return readJobParseConfigurationRow({ ...data, mode: enabled ? "on" : "off" });
+      }
       return readJobParseConfigurationRow(data);
     },
 

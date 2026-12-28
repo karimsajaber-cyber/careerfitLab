@@ -8,6 +8,8 @@ import { createSupabaseEvidenceMatchingRepository } from "./evidenceMatchingSupa
 export function matchCandidateEvidenceForUser(serviceClient: any, userId: string, body: unknown): Promise<EvidenceMatchingOutcome> {
   return runEvidenceMatchingForUser(userId, body, {
     repository: createSupabaseEvidenceMatchingRepository(serviceClient),
-    provider: createOpenAIEvidenceMatchingProvider(Deno.env.get("EVIDENCE_MATCHING_API_KEY") || ""),
+    get provider() {
+      return createOpenAIEvidenceMatchingProvider(Deno.env.get("EVIDENCE_MATCHING_API_KEY") || "");
+    },
   });
 }
