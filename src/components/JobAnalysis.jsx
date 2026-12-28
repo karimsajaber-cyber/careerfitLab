@@ -94,7 +94,7 @@ const COPY = {
     researchText: "We only show company information that comes from a verified source. None is connected yet, so nothing here is estimated or guessed.",
     postingDetailsTitle: "Posting details",
     postingDetailsHint: "What the posting says about pay, openings, the deadline, or how to apply. These describe the job, not you, so they are not counted as requirements or gaps.",
-    postingDetailKinds: { PAY_OFFERED: "Pay offered", OPENINGS: "Openings", DEADLINE: "Deadline", APPLICATION_METHOD: "How to apply" },
+    postingDetailKinds: { PAY_OFFERED: "Pay & benefits", OPENINGS: "Openings", DEADLINE: "Deadline", APPLICATION_METHOD: "How to apply" },
     seeStep: (number) => `See step ${number} in the action plan`,
     estimate: "Estimate",
     assessment: "Assessment",
@@ -185,7 +185,7 @@ const COPY = {
     researchText: "لا نعرض معلومات عن الشركة إلا من مصدر موثّق. لا يوجد مصدر موثّق متصل بعد، لذلك لا نقدّر ولا نخمّن شيئاً هنا.",
     postingDetailsTitle: "تفاصيل الإعلان",
     postingDetailsHint: "ما يذكره الإعلان عن الراتب أو عدد الشواغر أو آخر موعد أو طريقة التقديم. هذه تصف الوظيفة لا تصفك، لذلك لا تُحتسب متطلبات ولا فجوات.",
-    postingDetailKinds: { PAY_OFFERED: "الراتب المعروض", OPENINGS: "عدد الشواغر", DEADLINE: "آخر موعد", APPLICATION_METHOD: "طريقة التقديم" },
+    postingDetailKinds: { PAY_OFFERED: "الراتب والمزايا", OPENINGS: "عدد الشواغر", DEADLINE: "آخر موعد", APPLICATION_METHOD: "طريقة التقديم" },
     seeStep: (number) => `راجع الخطوة ${number.toLocaleString("ar")} في خطة العمل`,
     estimate: "تقدير",
     assessment: "تقييم",
@@ -450,9 +450,10 @@ export function buildReport(response) {
   }
   const requirementsById = new Map(requirements.map((requirement) => [requirement.id, requirement]));
   // Posting details (pay, openings, deadline, how to apply) describe the job, not the
-  // candidate: listed on their own, never as requirement rows. Absent in older results.
-  const postingDetails = asArray(evaluation.postingDetails).filter((detail) => detail && typeof detail.requirementId === "string");
-  const detailIds = new Set(postingDetails.map((detail) => detail.requirementId));
+  // candidate: lines of the posting, listed on their own. A requirement one of them
+  // accounts for is never a requirement row. Absent in older results.
+  const postingDetails = asArray(evaluation.postingDetails).filter((detail) => detail && typeof detail.text === "string" && detail.text);
+  const detailIds = new Set(postingDetails.flatMap((detail) => asArray(detail.requirementIds)));
 
   const rows = requirements.filter((requirement) => !detailIds.has(requirement.id)).map((requirement) => {
     const match = matches.get(requirement.id) ?? null;
@@ -996,11 +997,11 @@ function GapMatrix({ rows, language, copy, filter, onFilterChange, highlightedId
 function PostingDetails({ details, copy }) {
   return (
     <ul className="posting-details">
-      {details.map((detail) => (
-        <li key={detail.requirementId}>
+      {details.map((detail, index) => (
+        <li key={`${detail.kind}-${index}`}>
           <span className="posting-details__kind">{copy.postingDetailKinds[detail.kind] ?? detail.kind}</span>
-          <strong dir="auto">{detail.text}</strong>
-          {detail.postingSnippet && <p className="matrix__snippet"><span>{copy.postingSays}</span><q dir="auto">{detail.postingSnippet}</q></p>}
+          {/* The employer's own words, quoted as written. */}
+          <p className="matrix__snippet"><span>{copy.postingSays}</span><q dir="auto">{detail.text}</q></p>
         </li>
       ))}
     </ul>

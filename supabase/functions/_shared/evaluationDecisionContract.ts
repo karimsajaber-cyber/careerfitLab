@@ -448,23 +448,26 @@ export type EvaluationDecisionResult = {
   /** Absent in older results. */
   applicationWindow?: ApplicationWindowAssessment;
   /**
-   * Absent in older results. Lines Cycle 1 returned that describe the posting,
-   * not the candidate (pay offered, openings, deadline, how to apply). They are
-   * shown as posting facts and take no part in any score, gap, or reason.
+   * Absent in older results. Lines of the posting that describe the job, not
+   * the candidate (pay offered, openings, deadline, how to apply), taken word
+   * for word from the job description with no AI step. Shown as posting facts;
+   * they take no part in any score, gap, or reason.
    */
   postingDetails?: PostingDetail[];
 };
 
-/** What a posting detail describes. */
 export const POSTING_DETAIL_KINDS = ["PAY_OFFERED", "OPENINGS", "DEADLINE", "APPLICATION_METHOD"] as const;
 export type PostingDetailKind = (typeof POSTING_DETAIL_KINDS)[number];
 
 export type PostingDetail = {
-  requirementId: string;
   kind: PostingDetailKind;
-  /** The Cycle 1 requirement text and its verbatim posting excerpt, unchanged. */
+  /** One line of the job description, word for word (bullet marker removed). */
   text: string;
-  postingSnippet: string;
+  /**
+   * Cycle 1 requirements this line accounts for: lines the parser returned as
+   * "other" requirements anyway, now set aside from every assessment. Usually empty.
+   */
+  requirementIds: string[];
 };
 
 // ---------------------------------------------------------------------------
