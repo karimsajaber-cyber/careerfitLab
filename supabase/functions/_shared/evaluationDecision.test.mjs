@@ -1277,6 +1277,47 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
 }
 
 // ---------------------------------------------------------------------------
+// Regression (controlled run 2026-12-28, evaluation 8cf5db4d): Cycle 1 filed the
+// employer's labelled "How to apply:" line as a "tool" requirement and it was
+// assessed as a candidate gap. The employer's own label sets it aside, whatever
+// the category; a barrier or a personal circumstance never is.
+// ---------------------------------------------------------------------------
+{
+  const HOW_TO_APPLY = "How to apply: Submit your portfolio and GitHub link through the careers portal.";
+  const job = { ...ENGLISH_ME_OFFICER, jobDescription: `${ENGLISH_ME_OFFICER.jobDescription}\n${HOW_TO_APPLY}` };
+  const asTool = { category: "tool", text: "Portfolio and GitHub link submission", sourceSnippet: HOW_TO_APPLY };
+  const run = evaluate(job, ENGLISH_STRONG_ME_CANDIDATE, { requirementOverrides: { req_5: asTool } });
+  assert.deepEqual(run.result.postingDetails, [{ kind: "APPLICATION_METHOD", text: HOW_TO_APPLY, requirementIds: ["req_5"] }]);
+  assert.doesNotMatch(JSON.stringify([run.result.gapAnalysis, run.result.decision, run.result.linkedEvidence, run.result.screeningAssessment, run.result.competitiveness]), /"req_5"/,
+    "application instructions are never assessed as a candidate gap");
+  for (const label of ["To apply, email your CV and portfolio.", "Application process: two interviews and a short task.", "طريقة التقديم: أرسل سيرتك الذاتية عبر البوابة."]) {
+    assert.equal(m.postingDetailKind({ id: "req_x", category: "skill", priority: "MANDATORY", text: "x", sourceSnippet: label }), "APPLICATION_METHOD", label);
+  }
+
+  // Grounding: the labelled requirement can be neither dropped from the list nor smuggled back into a gap.
+  const groundingOf = (result) => m.findGroundingViolations(result, run.input.requirementParseResult.requirements, run.input.evidence.evidence, run.input.matches.matches, run.input.jobDescription);
+  const dropped = clone(run.result);
+  dropped.postingDetails = [];
+  assert.ok(groundingOf(dropped).includes("postingDetails:requirements"));
+
+  // Barriers stay protected: a disqualifier, a location or an eligibility condition under the same label is still assessed.
+  const kindOf = (overrides) => m.postingDetailKind({ id: "req_x", category: "tool", priority: "MANDATORY", text: "x", sourceSnippet: HOW_TO_APPLY, ...overrides });
+  assert.equal(kindOf({ priority: "DISQUALIFIER" }), null);
+  assert.equal(kindOf({ category: "location" }), null);
+  assert.equal(kindOf({ category: "eligibility" }), null);
+  const barrierLine = "How to apply: only Gaza Strip residents may submit a CV.";
+  const barrier = evaluate({ ...ENGLISH_ME_OFFICER, jobDescription: `${ENGLISH_ME_OFFICER.jobDescription}\n${barrierLine}` }, ENGLISH_CAREER_SWITCHER_CANDIDATE,
+    { requirementOverrides: { req_7: { sourceSnippet: barrierLine } } }).result;
+  assert.equal(barrier.postingDetails.some((item) => item.requirementIds.includes("req_7")), false);
+  assert.ok(barrier.eligibility.unresolvedRequirementIds.includes("req_7"), "the barrier is still checked by Eligibility");
+
+  // Only the employer's opening label counts: a duty that mentions applying, or a mid-line label, is not caught.
+  for (const sourceSnippet of ["Review how to apply for grants and support the team.", "Build dashboards. How to apply: see below.", "To applying teams, provide support."]) {
+    assert.equal(m.postingDetailKind({ id: "req_x", category: "skill", priority: "MANDATORY", text: "x", sourceSnippet }), null, sourceSnippet);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Headline: "Apply with conditions" counts gaps to address apart from details to confirm.
 // ---------------------------------------------------------------------------
 {

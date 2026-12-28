@@ -432,9 +432,27 @@ const LINE_MARKER = /^[\s\-–—*•·▪●◦]+/;
 /** A requirement excerpt this long or longer, found inside a line, makes the line a requirement line. */
 const REQUIREMENT_EXCERPT_MIN_CHARS = 12;
 
+/**
+ * A posting line the employer itself labels as application instructions
+ * ("How to apply: …", "To apply, …", "طريقة التقديم: …"). The label must open
+ * the excerpt and be followed by punctuation, so a requirement that only
+ * mentions applying is not caught.
+ */
+const APPLICATION_LABEL = /^(how to apply|to apply|application (process|instructions|method)|طريقة التقديم|للتقديم)\s*[:：,،\-–—]/i;
+/** Categories that hold personal circumstances: never set aside, even under an application label. */
+const PROTECTED_CATEGORIES: ReadonlySet<string> = new Set(["location", "eligibility"]);
+
 /** The posting-detail kind of a requirement, or null when it is about the candidate. Exported: re-run by the grounding check. */
 export function postingDetailKind(requirement: JobRequirement): PostingDetailKind | null {
-  if (requirement.category !== "other" || isDisqualifier(requirement)) return null;
+  if (isDisqualifier(requirement)) return null;
+  // Cycle 1 sometimes files labelled application instructions under another
+  // category (e.g. "tool"). The employer's own label settles it; a barrier or a
+  // personal circumstance is still never set aside.
+  if (!PROTECTED_CATEGORIES.has(requirement.category) &&
+      APPLICATION_LABEL.test(normalizeForSnippetMatch(requirement.sourceSnippet).replace(LINE_MARKER, ""))) {
+    return "APPLICATION_METHOD";
+  }
+  if (requirement.category !== "other") return null;
   return detailKindOf(`${requirement.text}\n${requirement.sourceSnippet}`);
 }
 
