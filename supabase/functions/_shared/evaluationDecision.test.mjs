@@ -70,7 +70,7 @@ function assertGrounded({ input, result }) {
   const requirementsById = new Map(input.requirementParseResult.requirements.map((r) => [r.id, r]));
   const matchById = new Map(input.matches.matches.map((match) => [match.requirementId, match]));
   const evidenceById = new Map(input.evidence.evidence.map((item) => [item.id, item]));
-  assert.deepEqual(m.findGroundingViolations(result, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches), []);
+  assert.deepEqual(m.findGroundingViolations(result, input.requirementParseResult.requirements, input.evidence.evidence, input.matches.matches, input.jobDescription), []);
   assert.deepEqual(Object.keys(result), RESULT_KEYS, "the structured JSON bundles every dimension");
   assert.deepEqual(JSON.parse(JSON.stringify(result)), result, "plain JSON: no undefined, functions, or NaN");
 
@@ -1181,13 +1181,13 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
     `Improve first: ${workCount} of the job's requirements ${workCount === 1 ? "needs" : "need"} work before you apply; ${unknownCount} more ${unknownCount === 1 ? "needs" : "need"} confirming in your profile.`,
   );
 
-  // Posting details (pay offered, openings, deadline, how to apply) are set aside verbatim
-  // and take no part in Fit, gaps, reasons, strengths, screening, or linked evidence.
+  // A Cycle 1 "other" requirement that is a posting detail is set aside from every
+  // assessment and still listed, by its excerpt, with the requirement it accounts for.
   const salary = { category: "other", text: "Salary: 900 USD per month" };
   const withDetail = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { requirementOverrides: { req_5: salary } });
   const detail = withDetail.result;
   const req5 = withDetail.input.requirementParseResult.requirements.find((r) => r.id === "req_5");
-  assert.deepEqual(detail.postingDetails, [{ requirementId: "req_5", kind: "PAY_OFFERED", text: salary.text, postingSnippet: req5.sourceSnippet }]);
+  assert.deepEqual(detail.postingDetails, [{ kind: "PAY_OFFERED", text: req5.sourceSnippet, requirementIds: ["req_5"] }]);
   const mentioned = JSON.stringify([detail.gapAnalysis, detail.decision, detail.linkedEvidence, detail.screeningAssessment, detail.competitiveness]);
   assert.doesNotMatch(mentioned, /"req_5"/);
   const withoutDetail = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { requirementOverrides: { req_5: { priority: "NICE_TO_HAVE" } } }).result;
@@ -1204,13 +1204,98 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.equal(barrier.postingDetails.length, 0);
   assert.ok(barrier.eligibility.unresolvedRequirementIds.includes("req_7"));
 
-  // Grounding re-derives posting details: they can be neither dropped nor smuggled into a gap.
+  // Grounding: a set-aside requirement can be neither dropped from the list nor smuggled into a gap.
+  const groundingOf = (result) => m.findGroundingViolations(result, withDetail.input.requirementParseResult.requirements, withDetail.input.evidence.evidence, withDetail.input.matches.matches, withDetail.input.jobDescription);
   const forged = clone(detail);
   forged.postingDetails = [];
-  assert.ok(m.findGroundingViolations(forged, withDetail.input.requirementParseResult.requirements, withDetail.input.evidence.evidence, withDetail.input.matches.matches).includes("postingDetails"));
+  assert.ok(groundingOf(forged).includes("postingDetails:requirements"));
   const smuggled = clone(detail);
   smuggled.decision.reasons.push({ code: "TARGETED_GAPS", requirementIds: ["req_5"], evidenceIds: [], text: "x" });
-  assert.ok(m.findGroundingViolations(smuggled, withDetail.input.requirementParseResult.requirements, withDetail.input.evidence.evidence, withDetail.input.matches.matches).includes("postingDetails:req_5:assessed"));
+  assert.ok(groundingOf(smuggled).includes("postingDetails:req_5:assessed"));
+}
+
+// ---------------------------------------------------------------------------
+// Posting details read word for word from the posting, with no AI step: shown
+// even when Cycle 1 leaves them out (as the prompt asks), never scored.
+// ---------------------------------------------------------------------------
+{
+  const META_LINES = [
+    "Salary: 900–1,200 USD per month",
+    "Application deadline: 15 January 2027",
+    "- To apply, send your CV to careers@example.com",
+    "3 open positions",
+    "Comfortable in a deadline-driven environment.",
+  ];
+  const withMeta = { ...ENGLISH_ME_OFFICER, jobDescription: `${ENGLISH_ME_OFFICER.jobDescription}\n\n${META_LINES.join("\n")}` };
+  const base = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE).result;
+  const meta = evaluate(withMeta, ENGLISH_STRONG_ME_CANDIDATE);
+  // Cycle 1 returned none of these lines; every one that names the posting is still listed, verbatim, in posting order.
+  assert.deepEqual(meta.result.postingDetails, [
+    { kind: "PAY_OFFERED", text: "Salary: 900–1,200 USD per month", requirementIds: [] },
+    { kind: "DEADLINE", text: "Application deadline: 15 January 2027", requirementIds: [] },
+    { kind: "APPLICATION_METHOD", text: "To apply, send your CV to careers@example.com", requirementIds: [] },
+    { kind: "OPENINGS", text: "3 open positions", requirementIds: [] },
+  ], "a deadline-driven duty is not a deadline");
+  for (const item of meta.result.postingDetails) assert.ok(withMeta.jobDescription.includes(item.text), "the employer's words");
+  // They change nothing else: every score, gap, reason, and the decision are identical.
+  const { postingDetails: _ignored, ...rest } = meta.result;
+  const { postingDetails: _none, ...baseRest } = base;
+  assert.deepEqual(rest, baseRest);
+
+  // The controlled-run posting of 2026-12-28 (requirements returned without these lines).
+  const VERIFY_POSTING = [
+    "Frontend Developer (React) — Remote",
+    "Salary: 900–1,200 USD per month",
+    "Application deadline: 15 January 2027",
+    "To apply, send your CV to careers@example.com",
+    "",
+    "Requirements:",
+    "- At least 2 years of experience building web applications with React and TypeScript.",
+    "- Must be available to work UTC+2 business hours.",
+    "Familiarity with automated testing is a plus.",
+  ].join("\n");
+  assert.deepEqual(m.extractPostingDetails(VERIFY_POSTING, []).map((item) => [item.kind, item.text]), [
+    ["PAY_OFFERED", "Salary: 900–1,200 USD per month"],
+    ["DEADLINE", "Application deadline: 15 January 2027"],
+    ["APPLICATION_METHOD", "To apply, send your CV to careers@example.com"],
+  ]);
+
+  // A line Cycle 1 read as a requirement about the candidate stays a requirement, never a posting detail.
+  const ACCOUNTANT = "Accountant\nPrepare monthly salary and payroll reports for the finance team.\nSalary: 700 USD per month";
+  const payroll = { id: "req_1", category: "skill", priority: "MANDATORY", text: "Payroll reporting", sourceSnippet: "Prepare monthly salary and payroll reports for the finance team." };
+  assert.deepEqual(m.extractPostingDetails(ACCOUNTANT, [payroll]).map((item) => item.text), ["Salary: 700 USD per month"]);
+
+  // Grounding re-derives the list from the posting and checks every line word for word.
+  const groundingOf = (result) => m.findGroundingViolations(result, meta.input.requirementParseResult.requirements, meta.input.evidence.evidence, meta.input.matches.matches, meta.input.jobDescription);
+  assert.deepEqual(groundingOf(meta.result), []);
+  const dropped = clone(meta.result);
+  dropped.postingDetails = dropped.postingDetails.slice(1);
+  assert.ok(groundingOf(dropped).includes("postingDetails"));
+  const invented = clone(meta.result);
+  invented.postingDetails[0].text = "Salary: 5,000 USD per month";
+  assert.ok(groundingOf(invented).includes("postingDetails:not_verbatim"));
+}
+
+// ---------------------------------------------------------------------------
+// Headline: "Apply with conditions" counts gaps to address apart from details to confirm.
+// ---------------------------------------------------------------------------
+{
+  const UNSTATED_KOBO = {
+    status: "UNKNOWN", matchedEvidenceIds: [], requirementSpecificStrength: "NONE", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE",
+    rationale: "The profile does not mention KoboToolbox or ODK.", gapNote: "State whether you have used KoboToolbox or ODK.",
+  };
+  const onlyUnstated = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { matchOverrides: { req_3: UNSTATED_KOBO } }).result;
+  assert.equal(onlyUnstated.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.equal(onlyUnstated.decision.headline, "You can apply once you confirm 1 detail in your profile.");
+
+  const powerBiPartial = {
+    status: "PARTIALLY_MET", matchedEvidenceIds: ["ev_4"], requirementSpecificStrength: "MODERATE", gapSeverity: "MINOR", gapResolution: "BRIDGEABLE",
+    rationale: "Power BI appears in a project only.", gapNote: "Describe a Power BI dashboard you built.",
+  };
+  const mixed = evaluate(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE, { matchOverrides: { req_3: UNSTATED_KOBO, req_5: powerBiPartial } }).result;
+  assert.equal(mixed.decision.decision, "APPLY_WITH_CONDITIONS");
+  assert.equal(mixed.decision.headline, "You can apply; address 1 gap in your application and confirm 1 detail in your profile.");
+  assert.doesNotMatch(mixed.decision.headline, /2 gaps/, "the unstated item is never counted as a gap");
 }
 
 // ---------------------------------------------------------------------------

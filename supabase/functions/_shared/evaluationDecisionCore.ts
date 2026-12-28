@@ -39,7 +39,9 @@
 
 import {
   isDisqualifier,
+  isVerbatimSnippet,
   JobRequirement,
+  normalizeForSnippetMatch,
   RequirementPriority,
   validateJobDescriptionInput,
   validateJobRequirementParseResult,
@@ -207,6 +209,8 @@ function validateApplicationWindow(value: unknown): { ok: true; value: number | 
 
 type ValidatedInput = {
   language: EvaluationLanguage;
+  /** Trimmed, validated job description: posting details are read from it. */
+  jobDescription: string;
   asOf: string;
   requirements: JobRequirement[];
   evidence: CandidateEvidenceItem[];
@@ -248,6 +252,7 @@ function validateInput(input: EvaluationDecisionInput): { ok: true; value: Valid
     ok: true,
     value: {
       language: input.language,
+      jobDescription: description.value,
       asOf: evidence.value.asOf,
       requirements: parsed.value.requirements,
       evidence: evidence.value.evidence,
@@ -403,23 +408,70 @@ export function compensationFor(entry: AssessedRequirement, language: Evaluation
 }
 
 // ---------------------------------------------------------------------------
-// Posting details: lines that describe the posting, not the candidate. Cycle 1
-// is told not to return them; this is the deterministic backstop. Only a
-// non-barrier "other" line whose own text or excerpt says so is set aside, so a
-// real requirement is never hidden: a barrier stays with Eligibility.
+// Posting details: lines that describe the job, not the candidate (pay offered,
+// openings, deadline, how to apply). Read word for word from the job
+// description with no AI step, so they are shown even when Cycle 1 (told not to
+// return them) leaves them out. A Cycle 1 "other" requirement that is one of
+// these anyway is set aside from every assessment. A barrier is never set
+// aside (Eligibility owns it), and a line Cycle 1 read as a requirement about
+// the candidate is never listed as a posting detail.
 // ---------------------------------------------------------------------------
 const POSTING_DETAIL_PATTERNS: ReadonlyArray<readonly [PostingDetailKind, RegExp]> = [
   ["PAY_OFFERED", /\b(salary|salaries|pay range|compensation package|wages?|stipend|per (hour|month|annum|year)|benefits package)\b|راتب|الراتب|رواتب|الأجر|مكافأة شهرية/i],
   ["OPENINGS", /\b(\d+\s+(open\s+)?(positions?|openings?|vacanc(y|ies)|seats?)|number of (positions|openings|vacancies|hires))\b|عدد الشواغر|عدد الوظائف|شواغر/i],
-  ["DEADLINE", /\b(deadline|closing date|apply (by|before)|applications? (close|closes|are due)|last (date|day) to apply)\b|آخر موعد|الموعد النهائي|تاريخ الإغلاق/i],
+  // "deadline-driven" describes the work, not the posting.
+  ["DEADLINE", /\b(deadline(?!-)|closing date|apply (by|before)|applications? (close|closes|are due)|last (date|day) to apply)\b|آخر موعد|الموعد النهائي|تاريخ الإغلاق/i],
   ["APPLICATION_METHOD", /\b(how to apply|send (your |a )?(cv|resume|cover letter)|submit (your |an? )?(cv|resume|application)|email (your )?(cv|resume)|apply (via|through|online))\b|طريقة التقديم|للتقديم|أرسل سيرتك|إرسال السيرة/i],
 ];
+const detailKindOf = (text: string): PostingDetailKind | null => POSTING_DETAIL_PATTERNS.find(([, pattern]) => pattern.test(text))?.[0] ?? null;
+
+/** A posting line is read as one line; a longer block is prose, not a posting fact. */
+const POSTING_LINE_MAX_CHARS = 240;
+/** List markers removed from the start of a line; what remains is still the employer's words. */
+const LINE_MARKER = /^[\s\-–—*•·▪●◦]+/;
+/** A requirement excerpt this long or longer, found inside a line, makes the line a requirement line. */
+const REQUIREMENT_EXCERPT_MIN_CHARS = 12;
 
 /** The posting-detail kind of a requirement, or null when it is about the candidate. Exported: re-run by the grounding check. */
 export function postingDetailKind(requirement: JobRequirement): PostingDetailKind | null {
   if (requirement.category !== "other" || isDisqualifier(requirement)) return null;
-  const text = `${requirement.text}\n${requirement.sourceSnippet}`;
-  return POSTING_DETAIL_PATTERNS.find(([, pattern]) => pattern.test(text))?.[0] ?? null;
+  return detailKindOf(`${requirement.text}\n${requirement.sourceSnippet}`);
+}
+
+/**
+ * Posting details of one posting, in posting order: each line of the job
+ * description that names pay, openings, a deadline, or how to apply, word for
+ * word, unless Cycle 1 read that line as a requirement about the candidate. A
+ * set-aside requirement whose excerpt is on no listed line is listed by its
+ * excerpt, so nothing set aside is dropped. Pure; exported and re-run by the
+ * grounding check.
+ */
+export function extractPostingDetails(jobDescription: string, requirements: readonly JobRequirement[]): PostingDetail[] {
+  const setAside = requirements.filter((requirement) => postingDetailKind(requirement) !== null);
+  const candidateExcerpts = requirements
+    .filter((requirement) => postingDetailKind(requirement) === null)
+    .map((requirement) => normalizeForSnippetMatch(requirement.sourceSnippet));
+  const overlaps = (line: string, excerpt: string) =>
+    excerpt.includes(line) || (excerpt.length >= REQUIREMENT_EXCERPT_MIN_CHARS && line.includes(excerpt));
+
+  const details: PostingDetail[] = [];
+  const seen = new Set<string>();
+  for (const raw of jobDescription.split(/\r?\n/)) {
+    const text = raw.replace(LINE_MARKER, "").trim();
+    if (!text || text.length > POSTING_LINE_MAX_CHARS || !isVerbatimSnippet(text, jobDescription)) continue;
+    const kind = detailKindOf(text);
+    const line = normalizeForSnippetMatch(text);
+    if (!kind || seen.has(line) || candidateExcerpts.some((excerpt) => overlaps(line, excerpt))) continue;
+    seen.add(line);
+    details.push({ kind, text, requirementIds: [] });
+  }
+  for (const requirement of setAside) {
+    const excerpt = normalizeForSnippetMatch(requirement.sourceSnippet);
+    const listed = details.find((detail) => overlaps(normalizeForSnippetMatch(detail.text), excerpt));
+    if (listed) listed.requirementIds.push(requirement.id);
+    else details.push({ kind: postingDetailKind(requirement)!, text: requirement.sourceSnippet, requirementIds: [requirement.id] });
+  }
+  return details;
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,7 +1401,15 @@ function buildHeadline(
           ? `يمكنك التقديم بشروط: لا تستوفي ${textOf(readiness.compensatedMandatoryGapIds[0])} كما ورد، لكن أدلتك تعوّضه؛ وضّح ذلك في طلبك.`
           : `You can apply with conditions: you do not meet ${textOf(readiness.compensatedMandatoryGapIds[0])} as written, but your evidence offsets it; make that case in your application.`;
       }
-      return ar ? `يمكنك التقديم مع معالجة ${open} من الفجوات في طلبك.` : `You can apply; address ${enCount(open, "gap", "gaps")} in your application.`;
+      // Gaps to address and details to confirm are counted apart: not stated is not missing.
+      if (!toWork) {
+        return ar
+          ? `يمكنك التقديم بعد تأكيد ${toConfirm} من التفاصيل في ملفك.`
+          : `You can apply once you confirm ${enCount(toConfirm, "detail", "details")} in your profile.`;
+      }
+      return ar
+        ? `يمكنك التقديم مع معالجة ${toWork} من الفجوات في طلبك${toConfirm ? `، وتأكيد ${toConfirm} من التفاصيل في ملفك` : ""}.`
+        : `You can apply; address ${enCount(toWork, "gap", "gaps")} in your application${toConfirm ? ` and confirm ${enCount(toConfirm, "detail", "details")} in your profile` : ""}.`;
     case "APPLY_NOW":
       if (offset) {
         return ar
@@ -1369,6 +1429,8 @@ export function findGroundingViolations(
   requirements: readonly JobRequirement[],
   evidence: readonly CandidateEvidenceItem[],
   matches: readonly RequirementMatchItem[],
+  /** The validated job description. When given, posting details are re-derived from it and checked word for word. */
+  jobDescription?: string,
 ): string[] {
   const violations: string[] = [];
   const requirementsById = new Map(requirements.map((requirement) => [requirement.id, requirement]));
@@ -1490,23 +1552,27 @@ export function findGroundingViolations(
     const tolerance = compensation.tolerance;
     if (tolerance && tolerance.shortfallYears > tolerance.allowedShortfallYears) violations.push(`compensation:${compensation.requirementId}:tolerance`);
   }
-  // Posting details: re-derived from Cycle 1, verbatim, and never assessed as a requirement.
+  // Posting details: a set-aside requirement is never assessed; the list is re-derived
+  // from the posting itself, and every line must be the employer's words.
+  const setAsideIds = new Set(requirements.filter((requirement) => postingDetailKind(requirement) !== null).map((requirement) => requirement.id));
+  const assessedIds = [
+    ...result.gapAnalysis.map((entry) => entry.requirementId),
+    ...result.decision.actionItems.map((item) => item.requirementId),
+    ...result.decision.strengths.map((strength) => strength.requirementId),
+    ...result.decision.reasons.flatMap((reason) => reason.requirementIds),
+    ...result.screeningAssessment.knockoutChecks.map((check) => check.requirementId),
+    ...result.linkedEvidence.flatMap((linked) => linked.requirementIds),
+  ];
+  for (const id of assessedIds) if (setAsideIds.has(id)) violations.push(`postingDetails:${id}:assessed`);
   if (result.postingDetails) {
-    const expectedDetails = requirements.flatMap((requirement) => {
-      const kind = postingDetailKind(requirement);
-      return kind ? [{ requirementId: requirement.id, kind, text: requirement.text, postingSnippet: requirement.sourceSnippet }] : [];
-    });
-    if (JSON.stringify(expectedDetails) !== JSON.stringify(result.postingDetails)) violations.push("postingDetails");
-    const detailIds = new Set(result.postingDetails.map((detail) => detail.requirementId));
-    const assessedIds = [
-      ...result.gapAnalysis.map((entry) => entry.requirementId),
-      ...result.decision.actionItems.map((item) => item.requirementId),
-      ...result.decision.strengths.map((strength) => strength.requirementId),
-      ...result.decision.reasons.flatMap((reason) => reason.requirementIds),
-      ...result.screeningAssessment.knockoutChecks.map((check) => check.requirementId),
-      ...result.linkedEvidence.flatMap((linked) => linked.requirementIds),
-    ];
-    for (const id of assessedIds) if (detailIds.has(id)) violations.push(`postingDetails:${id}:assessed`);
+    const listedIds = result.postingDetails.flatMap((detail) => detail.requirementIds);
+    if (listedIds.length !== setAsideIds.size || listedIds.some((id) => !setAsideIds.has(id))) violations.push("postingDetails:requirements");
+    if (jobDescription !== undefined) {
+      for (const detail of result.postingDetails) {
+        if (!isVerbatimSnippet(detail.text, jobDescription)) violations.push("postingDetails:not_verbatim");
+      }
+      if (JSON.stringify(extractPostingDetails(jobDescription, requirements)) !== JSON.stringify(result.postingDetails)) violations.push("postingDetails");
+    }
   }
   // Screening never carries a barrier as a knockout check.
   for (const check of result.screeningAssessment.knockoutChecks) {
@@ -1521,17 +1587,15 @@ export function findGroundingViolations(
 export function evaluateDecision(input: EvaluationDecisionInput): EvaluationOutcome {
   const validated = validateInput(input);
   if (!validated.ok) return validated;
-  const { language, asOf, requirements, evidence, matches, applicationForm, applicationWindowDays } = validated.value;
+  const { language, jobDescription, asOf, requirements, evidence, matches, applicationForm, applicationWindowDays } = validated.value;
 
   const evidenceById = new Map(evidence.map((item) => [item.id, item]));
   const matchById = new Map(matches.map((match) => [match.requirementId, match]));
   const requirementsById = new Map(requirements.map((requirement) => [requirement.id, requirement]));
-  // Posting details describe the posting, not the candidate: set aside before any dimension sees them.
-  const postingDetails: PostingDetail[] = requirements.flatMap((requirement) => {
-    const kind = postingDetailKind(requirement);
-    return kind ? [{ requirementId: requirement.id, kind, text: requirement.text, postingSnippet: requirement.sourceSnippet }] : [];
-  });
-  const detailIds = new Set(postingDetails.map((detail) => detail.requirementId));
+  // Posting details describe the job, not the candidate: read word for word from the
+  // posting, and any requirement that is one is set aside before any dimension sees it.
+  const postingDetails = extractPostingDetails(jobDescription, requirements);
+  const detailIds = new Set(postingDetails.flatMap((detail) => detail.requirementIds));
   // The match contract guarantees exactly one match per requirement and only known evidence ids.
   const all: Assessed[] = requirements.filter((requirement) => !detailIds.has(requirement.id)).map((requirement) => {
     const match = matchById.get(requirement.id)!;
@@ -1579,7 +1643,7 @@ export function evaluateDecision(input: EvaluationDecisionInput): EvaluationOutc
     applicationWindow,
     postingDetails,
   };
-  const violations = findGroundingViolations(result, requirements, evidence, matches);
+  const violations = findGroundingViolations(result, requirements, evidence, matches, jobDescription);
   if (violations.length) {
     return { ok: false, reason: "grounding_violation", errors: violations.map((path) => ({ path, code: "grounding_violation" })) };
   }
