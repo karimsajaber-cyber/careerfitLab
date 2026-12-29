@@ -1291,7 +1291,7 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.doesNotMatch(JSON.stringify([run.result.gapAnalysis, run.result.decision, run.result.linkedEvidence, run.result.screeningAssessment, run.result.competitiveness]), /"req_5"/,
     "application instructions are never assessed as a candidate gap");
   for (const label of ["To apply, email your CV and portfolio.", "Application process: two interviews and a short task.", "طريقة التقديم: أرسل سيرتك الذاتية عبر البوابة."]) {
-    assert.equal(m.postingDetailKind({ id: "req_x", category: "skill", priority: "MANDATORY", text: "x", sourceSnippet: label }), "APPLICATION_METHOD", label);
+    assert.equal(m.postingDetailKind({ id: "req_x", category: "skill", priority: "MANDATORY", text: "CV and portfolio submission", sourceSnippet: label }), "APPLICATION_METHOD", label);
   }
 
   // Grounding: the labelled requirement can be neither dropped from the list nor smuggled back into a gap.
@@ -1301,7 +1301,7 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
   assert.ok(groundingOf(dropped).includes("postingDetails:requirements"));
 
   // Barriers stay protected: a disqualifier, a location or an eligibility condition under the same label is still assessed.
-  const kindOf = (overrides) => m.postingDetailKind({ id: "req_x", category: "tool", priority: "MANDATORY", text: "x", sourceSnippet: HOW_TO_APPLY, ...overrides });
+  const kindOf = (overrides) => m.postingDetailKind({ id: "req_x", category: "tool", priority: "MANDATORY", text: "Portfolio and GitHub link submission", sourceSnippet: HOW_TO_APPLY, ...overrides });
   assert.equal(kindOf({ priority: "DISQUALIFIER" }), null);
   assert.equal(kindOf({ category: "location" }), null);
   assert.equal(kindOf({ category: "eligibility" }), null);
@@ -1313,8 +1313,84 @@ const NO_PROJECT_ALTERNATIVE = YEARS_GAP("PROFESSIONAL");
 
   // Only the employer's opening label counts: a duty that mentions applying, or a mid-line label, is not caught.
   for (const sourceSnippet of ["Review how to apply for grants and support the team.", "Build dashboards. How to apply: see below.", "To applying teams, provide support."]) {
-    assert.equal(m.postingDetailKind({ id: "req_x", category: "skill", priority: "MANDATORY", text: "x", sourceSnippet }), null, sourceSnippet);
+    assert.equal(m.postingDetailKind({ id: "req_x", category: "skill", priority: "MANDATORY", text: "Submit the application form", sourceSnippet }), null, sourceSnippet);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Regression (Karim, PR #14 review): a real candidate requirement under a "How to
+// apply:" / "طريقة التقديم:" label, even on the same line as the submission step,
+// is never stripped from evaluation. Only the procedural step is set aside.
+// ---------------------------------------------------------------------------
+{
+  const assessedIds = (result) => result.gapAnalysis.map((entry) => entry.requirementId);
+  const statusOf = (result, id) => result.gapAnalysis.find((entry) => entry.requirementId === id)?.status;
+  const sameLine = (job, candidate, line, procedural, candidateIds, stepText) => {
+    const base = evaluate(job, candidate).result;
+    const onLine = Object.fromEntries(candidateIds.map((id) => [id, { sourceSnippet: line }]));
+    const run = evaluate({ ...job, jobDescription: `${job.jobDescription}\n${line}` }, candidate,
+      { requirementOverrides: { ...onLine, [procedural]: { category: "tool", text: stepText, sourceSnippet: line } } }).result;
+    // The submission step alone is set aside; the line is still shown word for word.
+    assert.deepEqual(run.postingDetails, [{ kind: "APPLICATION_METHOD", text: line, requirementIds: [procedural] }]);
+    assert.deepEqual(assessedIds(run), assessedIds(base).filter((id) => id !== procedural));
+    const { postingDetails: _shown, ...assessment } = run;
+    const assessedText = JSON.stringify(assessment);
+    for (const id of candidateIds) {
+      assert.ok(!run.postingDetails.some((item) => item.requirementIds.includes(id)), `${id} is not set aside`);
+      assert.ok(assessedText.includes(`"${id}"`), `${id} on the labelled line is still assessed`);
+      assert.equal(statusOf(run, id), statusOf(base, id), `${id} is assessed exactly as before`);
+    }
+    // Control: the same step set aside on its own line. Every score and the decision match,
+    // so the degree and experience on the labelled line count exactly as they would anywhere else.
+    const stepOnly = "How to apply: Submit your CV through the careers portal.";
+    const control = evaluate({ ...job, jobDescription: `${job.jobDescription}\n${stepOnly}` }, candidate,
+      { requirementOverrides: { [procedural]: { category: "tool", text: stepText, sourceSnippet: stepOnly } } }).result;
+    assert.deepEqual(control.postingDetails.flatMap((item) => item.requirementIds), [procedural]);
+    for (const key of ["eligibility", "fit", "competitiveness", "readiness", "screeningAssessment"]) assert.deepEqual(run[key], control[key], key);
+    assert.equal(run.decision.decision, control.decision.decision);
+    assert.notDeepEqual(run.fit, base.fit, "the procedural step itself no longer counts");
+  };
+  // English: degree and years of experience on the same "How to apply:" line as the CV step.
+  sameLine(ENGLISH_ME_OFFICER, ENGLISH_STRONG_ME_CANDIDATE,
+    "How to apply: Submit your CV through the careers portal; applicants must hold a bachelor's degree in Statistics and at least 3 years of M&E experience.",
+    "req_5", ["req_1", "req_2"], "CV submission through the careers portal");
+  // Arabic: degree and experience under "طريقة التقديم:" with the submission step.
+  sameLine(ARABIC_ACCOUNTANT, ARABIC_ACCOUNTANT_CANDIDATE,
+    "طريقة التقديم: أرسل سيرتك الذاتية عبر البوابة، ويشترط بكالوريوس في المحاسبة وخبرة لا تقل عن سنتين.",
+    "req_5", ["req_1", "req_2"], "إرسال السيرة الذاتية عبر البوابة");
+
+  // A mandatory qualification filed in a procedural category under the label stays assessed,
+  // even when worded as something to send, and so does a step merged with a qualification.
+  const HOW = "How to apply: Send your CV, a copy of your professional license and proof of 2 years of experience to hr@example.com.";
+  const kindOf = (category, text) => m.postingDetailKind({ id: "req_x", category, priority: "MANDATORY", text, sourceSnippet: HOW });
+  for (const [category, text] of [
+    ["tool", "Valid professional license (copy required)"],
+    ["skill", "Proof of 2 years of experience"],
+    ["tool", "Send CV; bachelor's degree required"],
+    ["other", "Must hold a teaching certificate"],
+    ["education", "CV submission"], // candidate categories are always assessed
+    ["experience", "CV submission"],
+    ["language", "CV submission"],
+    ["tool", "KoboToolbox"], // no submission step in Cycle 1's wording
+  ]) assert.equal(kindOf(category, text), null, `${category}: ${text}`);
+  // End to end: an "other" qualification sharing the labelled line is assessed, not shown as a posting detail.
+  const NO_CERTIFICATE = {
+    status: "MISSING", matchedEvidenceIds: [], requirementSpecificStrength: "NONE", gapSeverity: "MODERATE", gapResolution: "BRIDGEABLE",
+    rationale: "The profile does not mention a teaching certificate.", gapNote: "State whether you hold a teaching certificate.",
+  };
+  const certificateLine = "How to apply: Send your CV to hr@example.com; applicants must hold a teaching certificate.";
+  const certificate = evaluate({ ...ENGLISH_ME_OFFICER, jobDescription: `${ENGLISH_ME_OFFICER.jobDescription}\n${certificateLine}` }, ENGLISH_STRONG_ME_CANDIDATE,
+    { matchOverrides: { req_6: NO_CERTIFICATE }, requirementOverrides: { req_6: { category: "other", text: "Must hold a teaching certificate", sourceSnippet: certificateLine } } }).result;
+  assert.ok(!certificate.postingDetails.some((item) => item.requirementIds.includes("req_6")));
+  const certificateAside = evaluate({ ...ENGLISH_ME_OFFICER, jobDescription: `${ENGLISH_ME_OFFICER.jobDescription}\n${certificateLine}` }, ENGLISH_STRONG_ME_CANDIDATE,
+    { matchOverrides: { req_6: NO_CERTIFICATE }, requirementOverrides: { req_6: { category: "other", text: "Send your CV to hr@example.com", sourceSnippet: certificateLine } } }).result;
+  assert.ok(certificateAside.postingDetails.some((item) => item.requirementIds.includes("req_6")), "control: a pure submission step on the same line is set aside");
+  assert.ok(certificate.gapAnalysis.some((entry) => entry.requirementId === "req_6"), "the missing certificate is assessed as a gap");
+  assert.ok(!certificateAside.gapAnalysis.some((entry) => entry.requirementId === "req_6"), "control: the set-aside step is not");
+  assert.ok(certificate.fit.assessedWeight > certificateAside.fit.assessedWeight, "the certificate counts in Fit");
+  const kindOfAr = (text) => m.postingDetailKind({ id: "req_x", category: "tool", priority: "MANDATORY", text, sourceSnippet: "طريقة التقديم: أرسل سيرتك وشهادة الخبرة." });
+  assert.equal(kindOfAr("إرسال شهادة خبرة لا تقل عن سنتين"), null);
+  assert.equal(kindOfAr("إرسال السيرة الذاتية"), "APPLICATION_METHOD");
 }
 
 // ---------------------------------------------------------------------------
