@@ -432,10 +432,54 @@ const LINE_MARKER = /^[\s\-–—*•·▪●◦]+/;
 /** A requirement excerpt this long or longer, found inside a line, makes the line a requirement line. */
 const REQUIREMENT_EXCERPT_MIN_CHARS = 12;
 
+/**
+ * A posting line the employer itself labels as application instructions
+ * ("How to apply: …", "To apply, …", "طريقة التقديم: …"). The label must open
+ * the excerpt and be followed by punctuation, so a requirement that only
+ * mentions applying is not caught.
+ */
+const APPLICATION_LABEL = /^(how to apply|to apply|application (process|instructions|method)|طريقة التقديم|للتقديم)\s*[:：,،\-–—]/i;
+/**
+ * The only categories a labelled line can be set aside from. Education,
+ * experience, language, location and eligibility are about the candidate and
+ * are always assessed, even under an application label.
+ */
+const PROCEDURAL_CATEGORIES: ReadonlySet<string> = new Set(["tool", "skill", "responsibility", "other"]);
+/** Cycle 1's wording of a procedural step: what to send, and how. */
+const SUBMISSION_STEP = /\b(submit|submission|send|email|e-mail|upload|attach|apply|application|cv|resume|résumé|cover letter|portfolio|github|link|portal|form)\b|أرسل|إرسال|ارفع|رفع|إرفاق|السيرة الذاتية|سيرتك|رسالة تغطية|البوابة|الرابط|نموذج/i;
+/** Wording of a candidate requirement: a line that has any of these stays assessed. */
+const CANDIDATE_QUALIFICATION = /\b(degree|bachelor'?s?|master'?s?|diploma|phd|doctorate|graduate|years?|experience|experienced|certifi(ed|cate|cation)|licen[cs]ed?|qualif(ied|ication)|must (have|hold|be)|required|requires?|proficien(t|cy)|fluent|fluency|at least|minimum)\b|شهادة|بكالوريوس|ماجستير|دكتوراه|دبلوم|سنوات|سنة|سنتين|خبرة|مؤهل|رخصة|ترخيص|يشترط|يجب|إجادة|حد أدنى|على الأقل/i;
+
+/**
+ * True when a requirement is a procedural application step the employer
+ * labelled as such, not something about the candidate: an opening application
+ * label on its excerpt, a procedural category, and Cycle 1's own wording names
+ * a submission step and no qualification. Judged per requirement, so on a
+ * mixed line ("How to apply: send your CV; a bachelor's degree is required")
+ * the CV step is set aside and the degree is still assessed.
+ */
+function isLabelledApplicationStep(requirement: JobRequirement): boolean {
+  return PROCEDURAL_CATEGORIES.has(requirement.category) &&
+    APPLICATION_LABEL.test(normalizeForSnippetMatch(requirement.sourceSnippet).replace(LINE_MARKER, "")) &&
+    SUBMISSION_STEP.test(requirement.text) &&
+    !CANDIDATE_QUALIFICATION.test(requirement.text);
+}
+
 /** The posting-detail kind of a requirement, or null when it is about the candidate. Exported: re-run by the grounding check. */
 export function postingDetailKind(requirement: JobRequirement): PostingDetailKind | null {
-  if (requirement.category !== "other" || isDisqualifier(requirement)) return null;
-  return detailKindOf(`${requirement.text}\n${requirement.sourceSnippet}`);
+  if (isDisqualifier(requirement)) return null;
+  // Cycle 1 sometimes files labelled application instructions under another
+  // category (e.g. "tool"). A barrier, or a candidate requirement on the same
+  // labelled line, is never set aside.
+  if (isLabelledApplicationStep(requirement)) return "APPLICATION_METHOD";
+  if (requirement.category !== "other") return null;
+  const kind = detailKindOf(`${requirement.text}\n${requirement.sourceSnippet}`);
+  // An "other" requirement whose own wording names a qualification may share its
+  // line with posting facts ("Send your CV; must hold a teaching certificate"):
+  // it stays assessed unless its own wording is the posting detail, and it is
+  // never an application step.
+  if (kind && CANDIDATE_QUALIFICATION.test(requirement.text) && (kind === "APPLICATION_METHOD" || detailKindOf(requirement.text) !== kind)) return null;
+  return kind;
 }
 
 /**
